@@ -15,7 +15,7 @@ session_set_cookie_params(['httponly' => true, 'samesite' => 'Lax', 'secure' => 
 session_start();
 $cfg = require __DIR__ . '/config.php';
 
-const APP_NAME = 'Rentals';
+const APP_NAME = 'Tenantry';
 
 /* ---------- language: the English texts in the code are the source; lang_de.php translates them (a missing entry simply stays English) ---------- */
 $I18N = ['lang' => 'en', 'dict' => []];
@@ -61,7 +61,7 @@ function entPlural(array $ent): string { return t(strtolower($ent['label'])); }
 
 /* Show what went wrong instead of a blank page (details only after login). */
 function crashPage(string $what, string $where): void {
-    error_log('Rentals: ' . $what . ' at ' . $where);
+    error_log(APP_NAME . ': ' . $what . ' at ' . $where);
     if (!headers_sent()) http_response_code(500);
     echo '<div style="font:16px/1.5 system-ui,sans-serif;max-width:46rem;margin:2rem auto;padding:1rem 1.25rem;border-left:4px solid #b3322a;background:#fff;color:#1d2a2e"><b>Something went wrong.</b>';
     if (!empty($_SESSION['ok'])) echo '<p style="margin:.5rem 0 0">' . htmlspecialchars($what, ENT_QUOTES, 'UTF-8') . '</p><p style="margin:.5rem 0 0;color:#667579;font-size:.9rem">'
@@ -516,7 +516,7 @@ if (empty($_SESSION['ok'])) {
         } else { sleep(1); $msg = t('Wrong username or password.'); }
     }
     head(t('Log in'), '', false);
-    echo '<div class="login"><h1>Rentals</h1><form method="post" class="form">';
+    echo '<div class="login"><h1>' . APP_NAME . '</h1><form method="post" class="form">';
     if ($cfg['password_hash'] === '') {
         echo '<p class="wide">' . t('First run: choose a password. Copy the hash that appears into <code>config.php</code> as <code>password_hash</code>.') . '</p>'
            . '<label><span>' . t('New password') . '</span><input type="password" name="pw" required autofocus></label>';
