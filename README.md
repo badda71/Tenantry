@@ -1,0 +1,47 @@
+# Tenantry
+
+A small rental manager for one landlord: tenants, rental objects (garages, apartments, land, gardens), contracts, payments, balances and bank CSV import. PHP and SQLite, no framework, no build step. The interface is available in English and German.
+
+## Features
+
+- **Tenants and former tenants**, with all payments and a running balance per tenant.
+- **Objects** with rental history and vacancy status, and **contracts** with rent changes from a given date.
+- **Payments** and **overview ledgers** that show who is behind and who is settled.
+- **Bank import** from the CSV of your online banking: column profiles, matching by regular expressions, review of everything unclear before booking, undo, and automatic ignore rules.
+- **Excel / CSV import** for tenants, objects, contracts and payments (English and German column headers).
+- Searchable drop-downs; a contract chosen in a form sets its tenant, and a tenant limits the contracts offered.
+- Works on phones, in light and dark mode.
+
+## Requirements
+
+PHP 7.4 or newer with PDO SQLite, and any web server that runs PHP (XAMPP works).
+
+## Install
+
+1. Copy `index.php`, `bank.php` and `lang_de.php` to a folder on the server.
+2. Copy `config.sample.php` to `config.php`.
+3. Open the app in the browser, enter the password you want and paste the hash it shows into `config.php` (`password_hash`).
+4. The database (`data/rentals.sqlite`) is created on the first start. If your host allows it, point `db` in `config.php` to a folder outside the web root.
+
+The language is set under **Settings**.
+
+## Update
+
+1. Copy `data/rentals.sqlite` somewhere safe.
+2. Replace `index.php`, `bank.php` and `lang_de.php`. Keep your own `config.php`.
+3. Upgrades of the database are additive and run automatically; older versions of the scripts keep working on the upgraded database.
+
+## Files
+
+| File | Purpose |
+| --- | --- |
+| `index.php` | The application |
+| `bank.php` | Bank import (included by `index.php`) |
+| `lang_de.php` | German texts; without it the app stays in English |
+| `config.sample.php` | Template for `config.php` (user name, password hash, database path, currency) |
+
+`config.php` and the `data/` folder hold your password hash and your data. They are listed in `.gitignore` and must not be committed.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
