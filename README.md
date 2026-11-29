@@ -9,17 +9,18 @@ A small rental manager for one landlord: tenants, rental objects (garages, apart
 - **Payments** and **overview ledgers** that show who is behind and who is settled.
 - **Year table** (Payments → Year): the payments of one calendar year with objects as rows and months as columns, filterable by free text and source. Payments made in the last days of a month count for the next month (configurable under Settings); a payment that belongs to a tenant but to no contract is divided among the tenant’s objects. Months whose rent is not (fully) paid yet are shown in yellow; a later payment that makes up for them turns them back to normal.
 - **Bank import** from the CSV of your online banking: column profiles, matching by regular expressions, review of everything unclear before booking, undo, and automatic ignore rules.
+- **Bank connection (FinTS), work in progress** (Bank import → Bank connection): set up a connection per bank and test it. The test logs in, asks for the TAN where needed (including photoTAN pictures), lists the accounts and shows the last 30 days of bookings. It does not import anything yet. The bank PIN is never stored.
 - **Excel / CSV import** for tenants, objects, contracts and payments (English and German column headers).
 - Searchable drop-downs; a contract chosen in a form sets its tenant, and a tenant limits the contracts offered.
 - Works on phones, in light and dark mode.
 
 ## Requirements
 
-PHP 7.4 or newer with PDO SQLite, and any web server that runs PHP (XAMPP works).
+PHP 7.4 or newer with PDO SQLite, and any web server that runs PHP (XAMPP works). The bank connection (FinTS) additionally needs PHP 8.0 or newer with the `curl` and `mbstring` extensions and a FinTS product registration number from Die Deutsche Kreditwirtschaft; without them the rest of the app works as before.
 
 ## Install
 
-1. Copy `index.php`, `bank.php` and `lang_de.php` to a folder on the server.
+1. Copy `index.php`, `bank.php`, `fints.php`, `lang_de.php` and the folder `lib` to a folder on the server (`fints.php` and `lib` are only needed for the bank connection).
 2. Copy `config.sample.php` to `config.php`.
 3. Open the app in the browser, enter the password you want and paste the hash it shows into `config.php` (`password_hash`).
 4. The database (`data/rentals.sqlite`) is created on the first start. If your host allows it, point `db` in `config.php` to a folder outside the web root.
@@ -29,7 +30,7 @@ The language is set under **Settings**.
 ## Update
 
 1. Copy `data/rentals.sqlite` somewhere safe.
-2. Replace `index.php`, `bank.php` and `lang_de.php`. Keep your own `config.php`.
+2. Replace `index.php`, `bank.php`, `fints.php`, `lang_de.php` and the folder `lib`. Keep your own `config.php`.
 3. Upgrades of the database are additive and run automatically; older versions of the scripts keep working on the upgraded database.
 
 ## Files
@@ -38,6 +39,8 @@ The language is set under **Settings**.
 | --- | --- |
 | `index.php` | The application |
 | `bank.php` | Bank import (included by `index.php`) |
+| `fints.php` | Bank connection through FinTS: connections and test page (included by `index.php`) |
+| `lib/` | Bundled libraries for it, no Composer needed: [phpFinTS](https://github.com/nemiah/phpFinTS) and [psr/log](https://github.com/php-fig/log), both MIT, see `lib/README.md` |
 | `lang_de.php` | German texts; without it the app stays in English |
 | `config.sample.php` | Template for `config.php` (user name, password hash, database path, currency) |
 
@@ -45,4 +48,4 @@ The language is set under **Settings**.
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE). The libraries in `lib/` are MIT-licensed as well; their licenses are in their folders.

@@ -720,7 +720,8 @@ function bankProfileSummary(array $p): string {
 function bankList(PDO $pdo): void {
     bankCleanup();
     $sources = $pdo->query("SELECT source FROM bank_imports WHERE source<>'' UNION SELECT name FROM bank_profiles ORDER BY 1")->fetchAll(PDO::FETCH_COLUMN);
-    echo '<h1>' . t('Bank import') . '</h1><form method="post" class="form" enctype="multipart/form-data" action="?p=bank&a=upload">' . csrf()
+    echo '<div class="bar"><h1>' . t('Bank import') . '</h1>' . (function_exists('fintsPage') ? '<a class="btn" href="?p=bank&a=fints">' . t('Bank connection (FinTS)') . '</a>' : '') . '</div>'
+       . '<form method="post" class="form" enctype="multipart/form-data" action="?p=bank&a=upload">' . csrf()
        . '<label class="wide"><span>' . t('CSV file from your online banking') . '</span><input type="file" name="file" accept=".csv,.txt" required></label>'
        . '<label class="wide"><span>' . t('Account label (optional). It is stored as the “Source” of the payments; default is the name of the bank profile.') . '</span>'
        . '<input name="source" list="srcs" autocomplete="off" placeholder="' . h(t('e.g. Sparkasse Hof')) . '">';
