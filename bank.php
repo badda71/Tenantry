@@ -716,6 +716,7 @@ function bankBook(PDO $pdo, int $imp): array {
 function bankPage(PDO $pdo, string $a): void {
     if ($a === 'profile') bankProfileForm();
     elseif ($a === 'review') bankReview($pdo, (int)($_GET['imp'] ?? 0));
+    elseif ($a === 'history') bankHistory($pdo);
     else bankList($pdo);
 }
 
@@ -725,6 +726,54 @@ function bankProfileSummary(array $p): string {
     $labels = ['date' => t('Date'), 'amount' => t('Amount'), 'debit' => t('Debit'), 'desc' => t('Description'), 'match' => t('Matching only')]; $out = [];
     foreach ($labels as $k => $l) if (!empty($g[$k])) $out[] = $l . ': ' . implode(', ', $g[$k]);
     return implode(' · ', $out);
+}
+
+const BANK_PAST = "(status<>'open' OR n_booked+n_ignored>0)";   // imports that belong in the history: finished, undone, or partly decided
+const BANK_HIST_SHORT = 5;    // past imports shown on the Bank import page
+const BANK_HIST_STEP = 25;    // past imports per step on the history page
+
+/** The table of past imports. */
+function bankHistoryTable(array $hist): void {
+    echo '<div class="scroll"><table><thead><tr><th>' . t('Uploaded') . '</th><th>' . t('File') . '</th><th>' . t('Source') . '</th><th class="num">' . t('Booked') . '</th><th class="num">' . t('Ignored') . '</th><th>' . t('Status') . '</th><th></th></tr></thead><tbody>';
+    foreach ($hist as $i) {
+        echo '<tr><td>' . h(dmy($i['created'])) . '</td><td>' . h($i['filename']) . '</td><td>' . h($i['source']) . '</td><td class="num">' . (int)$i['n_booked'] . '</td><td class="num">' . (int)$i['n_ignored'] . '</td>'
+           . '<td>' . h(t(['open' => 'unfinished', 'done' => 'complete', 'undone' => 'undone'][$i['status']] ?? $i['status'])) . '</td><td class="act">';
+        if ($i['status'] !== 'undone')
+            echo '<form method="post" action="?p=bank&a=undo&imp=' . (int)$i['id'] . '" onsubmit="return confirm(' . jsq(t('Delete the %d payments booked by this import? Payments you edited since will be deleted too.', (int)$i['n_booked'])) . ')">'
+               . csrf() . '<button class="link danger">' . t('Undo import') . '</button></form>';
+        echo '</td></tr>';
+    }
+    echo '</tbody></table></div>';
+}
+
+/** All past imports, newest first, with a search, a source and a status filter and "Show more". */
+function bankHistory(PDO $pdo): void {
+    $q = trim((string)($_GET['q'] ?? '')); $src = (string)($_GET['src'] ?? ''); $st = (string)($_GET['st'] ?? '');
+    if (!in_array($st, ['done', 'undone', 'open'], true)) $st = '';
+    $n = max(BANK_HIST_STEP, min(5000, (int)($_GET['n'] ?? BANK_HIST_STEP)));
+    $where = [BANK_PAST]; $args = [];
+    if ($q !== '') foreach (preg_split('/\s+/u', mb_strtolower($q)) as $w) { $where[] = LOWER_FN . "(filename || ' ' || source) LIKE ? ESCAPE '\\'"; $args[] = '%' . addcslashes($w, '\\%_') . '%'; }
+    if ($src !== '') { $where[] = 'source = ?'; $args[] = $src; }
+    if ($st !== '') { $where[] = 'status = ?'; $args[] = $st; }
+    $w = implode(' AND ', $where);
+    $c = $pdo->prepare("SELECT COUNT(*) FROM bank_imports WHERE $w"); $c->execute($args); $total = (int)$c->fetchColumn();
+    $r = $pdo->prepare("SELECT * FROM bank_imports WHERE $w ORDER BY id DESC LIMIT " . $n); $r->execute($args); $rows = $r->fetchAll();
+    $sources = $pdo->query("SELECT DISTINCT source FROM bank_imports WHERE source<>'' AND " . BANK_PAST . " ORDER BY source")->fetchAll(PDO::FETCH_COLUMN);
+
+    echo '<div class="bar"><h1>' . h(t('Past imports')) . '</h1><a class="btn" href="?p=bank">' . h(t('Back to Bank import')) . '</a></div>'
+       . '<form class="find" method="get" action="index.php"><input type="hidden" name="p" value="bank"><input type="hidden" name="a" value="history">'
+       . '<input type="search" name="q" value="' . h($q) . '" placeholder="' . h(t('Search file or source…')) . '" aria-label="' . h(t('Search')) . '">'
+       . '<select name="src" aria-label="' . h(t('Source')) . '" onchange="this.form.submit()"><option value="">' . h(t('All sources')) . '</option>';
+    foreach ($sources as $sv) echo '<option value="' . h($sv) . '"' . ($sv === $src ? ' selected' : '') . '>' . h($sv) . '</option>';
+    echo '</select><select name="st" aria-label="' . h(t('Status')) . '" onchange="this.form.submit()"><option value="">' . h(t('All statuses')) . '</option>';
+    foreach (['done' => 'complete', 'undone' => 'undone', 'open' => 'unfinished'] as $k => $l) echo '<option value="' . $k . '"' . ($k === $st ? ' selected' : '') . '>' . h(t($l)) . '</option>';
+    echo '</select><button class="btn">' . h(t('Search')) . '</button>'
+       . ($q !== '' || $src !== '' || $st !== '' ? ' <a class="btn" href="?p=bank&amp;a=history">' . h(t('Clear filters')) . '</a>' : '') . '</form>';
+    if (!$rows) { echo '<p class="empty">' . h(t('Nothing found.')) . '</p>'; return; }
+    echo '<p class="note" style="margin:.25rem 0 .75rem">' . h(count($rows) < $total ? t('Showing %1$d of %2$d past imports.', count($rows), $total) : tn($total, '%d past import', '%d past imports', $total)) . '</p>';
+    bankHistoryTable($rows);
+    if (count($rows) < $total)
+        echo '<p><a class="btn" href="' . h('?p=bank&a=history' . ($q !== '' ? '&q=' . rawurlencode($q) : '') . ($src !== '' ? '&src=' . rawurlencode($src) : '') . ($st !== '' ? '&st=' . $st : '') . '&n=' . ($n + BANK_HIST_STEP)) . '">' . h(t('Show more')) . '</a></p>';
 }
 
 function bankList(PDO $pdo): void {
@@ -752,18 +801,12 @@ function bankList(PDO $pdo): void {
                . '<form method="post" action="?p=bank&a=discard&imp=' . (int)$i['id'] . '" onsubmit="return confirm(' . jsq(t('Discard the entries of this import that are not booked yet?')) . ')">' . csrf() . '<button class="link danger">' . t('Discard') . '</button></form></td></tr>';
         echo '</tbody></table></div>';
     }
-    $hist = $pdo->query("SELECT * FROM bank_imports WHERE status<>'open' OR n_booked+n_ignored>0 ORDER BY id DESC LIMIT 30")->fetchAll();
+    $hist = $pdo->query("SELECT * FROM bank_imports WHERE " . BANK_PAST . " ORDER BY id DESC LIMIT " . BANK_HIST_SHORT)->fetchAll();
     if ($hist) {
-        echo '<h2>' . t('Past imports') . '</h2><div class="scroll"><table><thead><tr><th>' . t('Uploaded') . '</th><th>' . t('File') . '</th><th>' . t('Source') . '</th><th class="num">' . t('Booked') . '</th><th class="num">' . t('Ignored') . '</th><th>' . t('Status') . '</th><th></th></tr></thead><tbody>';
-        foreach ($hist as $i) {
-            echo '<tr><td>' . h(dmy($i['created'])) . '</td><td>' . h($i['filename']) . '</td><td>' . h($i['source']) . '</td><td class="num">' . (int)$i['n_booked'] . '</td><td class="num">' . (int)$i['n_ignored'] . '</td>'
-               . '<td>' . h(t(['open' => 'unfinished', 'done' => 'complete', 'undone' => 'undone'][$i['status']] ?? $i['status'])) . '</td><td class="act">';
-            if ($i['status'] !== 'undone')
-                echo '<form method="post" action="?p=bank&a=undo&imp=' . (int)$i['id'] . '" onsubmit="return confirm(' . jsq(t('Delete the %d payments booked by this import? Payments you edited since will be deleted too.', (int)$i['n_booked'])) . ')">'
-                   . csrf() . '<button class="link danger">' . t('Undo import') . '</button></form>';
-            echo '</td></tr>';
-        }
-        echo '</tbody></table></div>';
+        $nAll = (int)$pdo->query("SELECT COUNT(*) FROM bank_imports WHERE " . BANK_PAST)->fetchColumn();
+        echo '<h2>' . t('Past imports') . '</h2>';
+        bankHistoryTable($hist);
+        if ($nAll > count($hist)) echo '<p class="note">' . h(t('Showing the latest %1$d of %2$d.', count($hist), $nAll)) . ' <a href="?p=bank&amp;a=history">' . h(t('Show all past imports')) . '</a></p>';
     }
     $profs = $pdo->query("SELECT * FROM bank_profiles ORDER BY name")->fetchAll();
     if ($profs) {

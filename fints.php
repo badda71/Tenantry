@@ -28,10 +28,16 @@ function fintsReady(): string {
     require_once __DIR__ . '/lib/autoload.php';
     return '';
 }
+/** The FinTS product registration number (from Die Deutsche Kreditwirtschaft). It belongs to the installation, not to a user: it is set in config.php
+ *  ('fints_product') and never shown in the interface. A value an earlier version stored in the database is still used when config.php has none. */
 function fintsProduct(PDO $pdo): string {
+    global $cfg;
+    $v = trim((string)($cfg['fints_product'] ?? ''));
+    if ($v !== '') return $v;
     $st = $pdo->prepare("SELECT v FROM settings WHERE k='fints_product'"); $st->execute();
     return trim((string)$st->fetchColumn());
 }
+function fintsNoProduct(): string { return t('The FinTS product registration number is missing. Add it to config.php as “fints_product”.'); }
 function fintsConn(PDO $pdo, int $id): ?array {
     $st = $pdo->prepare('SELECT * FROM fints_conn WHERE id=?'); $st->execute([$id]);
     return $st->fetch() ?: null;
@@ -346,10 +352,6 @@ function fintsPost(PDO $pdo, string $a): void {
     $id = (int)($_GET['id'] ?? 0);
     $back = '&a=fints';
     switch ($a) {
-    case 'fints_product':
-        $v = trim((string)($_POST['product'] ?? ''));
-        $pdo->prepare("INSERT OR REPLACE INTO settings(k, v) VALUES ('fints_product', ?)")->execute([$v]);
-        go('bank', $v === '' ? t('Registration number removed.') : t('Registration number saved.'), $back);
     case 'fints_save':
         $v = ['name' => trim((string)($_POST['name'] ?? '')), 'bank_code' => preg_replace('/\s+/', '', (string)($_POST['bank_code'] ?? '')),
               'url' => trim((string)($_POST['url'] ?? '')), 'user_id' => trim((string)($_POST['user_id'] ?? ''))];
@@ -411,7 +413,7 @@ function fintsRun(PDO $pdo, int $id, string $mode = 'test'): void {
     $back = $fetch ? '' : '&a=fints';   // a fetch starts on the bank import page, so its problems are shown there
     $conn = fintsConn($pdo, $id) ?: go('bank', t('Record not found.'), $back, true);
     if ($why = fintsReady()) go('bank', $why, $back, true);
-    if (fintsProduct($pdo) === '') go('bank', t('Enter the FinTS product registration number first.'), '&a=fints', true);
+    if (fintsProduct($pdo) === '') go('bank', fintsNoProduct(), $back, true);
     $pin = (string)($_POST['pin'] ?? '');
     if ($pin === '') go('bank', t('Enter your bank PIN.'), $back, true);
     $S = ['conn' => $id, 'stage' => 'login', 'idx' => 0, 'acc' => '', 'res' => [], 'tan' => [], 'log' => [], 'mode' => $mode, 'found' => [], 'sel' => [], 'meta' => [], 'from' => ''];
@@ -487,20 +489,11 @@ function fintsPage(PDO $pdo, string $a): void {
 }
 
 function fintsOverview(PDO $pdo): void {
-    $why = fintsReady(); $prod = fintsProduct($pdo); $mark = fn(bool $ok) => $ok ? '<span style="color:var(--good)">✓</span>' : '<span class="flag">✗</span>';
+    $why = fintsReady();
+    if ($why === '' && fintsProduct($pdo) === '') $why = fintsNoProduct();
     echo '<div class="bar"><h1>' . h(t('Bank connection (FinTS)')) . '</h1><a class="btn" href="?p=bank">' . h(t('Back to the bank import')) . '</a></div>'
        . '<p class="note">' . h(t('Set up the connection to your bank here and test it. The test only logs in, lists the accounts and shows the last %d days of bookings; nothing is imported. The bookings are fetched on the Bank import page. Your bank PIN is never stored: you type it for every test or fetch.', FINTS_DAYS)) . '</p>';
-    echo '<div class="card"><h3>' . h(t('Requirements')) . '</h3><table><tbody>'
-       . '<tr><td>' . $mark(PHP_VERSION_ID >= 80000) . '</td><td>' . h(t('PHP 8.0 or newer')) . '</td><td class="mute">PHP ' . h(PHP_VERSION) . '</td></tr>'
-       . '<tr><td>' . $mark(extension_loaded('curl')) . '</td><td>' . h(t('PHP extension curl')) . '</td><td></td></tr>'
-       . '<tr><td>' . $mark(extension_loaded('mbstring')) . '</td><td>' . h(t('PHP extension mbstring')) . '</td><td></td></tr>'
-       . '<tr><td>' . $mark(is_file(__DIR__ . '/lib/autoload.php')) . '</td><td>' . h(t('Bundled FinTS library (folder “lib”)')) . '</td><td></td></tr>'
-       . '<tr><td>' . $mark($prod !== '') . '</td><td>' . h(t('Product registration number')) . '</td><td></td></tr></tbody></table>'
-       . ($why !== '' ? '<p class="flag" style="margin-bottom:0">' . h($why) . '</p>' : '') . '</div>';
-    echo '<div class="card"><h3>' . h(t('Product registration number')) . '</h3>'
-       . '<form method="post" class="inline" action="?p=bank&amp;a=fints_product">' . csrf()
-       . '<input class="inp" name="product" value="' . h($prod) . '" maxlength="40" autocomplete="off" style="width:20rem;max-width:100%" placeholder="' . h(t('Number from Die Deutsche Kreditwirtschaft')) . '"> <button class="primary">' . h(t('Save')) . '</button></form>'
-       . '<p class="note" style="margin-bottom:0">' . h(t('The FinTS registration number identifies Tenantry towards your bank. It is not your PIN and not secret.')) . '</p></div>';
+    if ($why !== '') echo '<div class="errs">' . h($why) . '</div>';
 
     $conns = fintsConns($pdo);
     echo '<div class="bar"><h2 style="margin:0">' . h(t('Connections')) . '</h2><a class="btn primary" href="?p=bank&amp;a=fints_edit">' . h(t('Add connection')) . '</a></div>';
@@ -547,7 +540,7 @@ function fintsFetchCard(PDO $pdo): bool {
     if (!$conns) return false;
     echo '<div class="card"><h3>' . h(t('Fetch from your bank')) . '</h3>';
     if (($why = fintsReady()) !== '') { echo '<p class="flag" style="margin:0">' . h($why) . '</p></div>'; return true; }
-    if (fintsProduct($pdo) === '') { echo '<p class="flag" style="margin:0">' . h(t('Enter the FinTS product registration number first.')) . ' <a href="?p=bank&amp;a=fints">' . h(t('Bank connection (FinTS)')) . '</a></p></div>'; return true; }
+    if (fintsProduct($pdo) === '') { echo '<p class="flag" style="margin:0">' . h(fintsNoProduct()) . '</p></div>'; return true; }
     $first = true;
     foreach ($conns as $c) {
         $i = (int)$c['id']; $acc = fintsStored($c); $on = array_values(array_filter($acc, fn($a) => !empty($a['on'])));
