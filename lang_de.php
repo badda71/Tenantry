@@ -492,4 +492,9 @@ return [
     'Rent is usually paid at the end of the month for the month to come. A payment made in the last days of a month is therefore shown in the next month of the year table (Payments → Year). 0 switches this off.' => 'Die Miete wird meist am Monatsende für den kommenden Monat gezahlt. Eine Zahlung in den letzten Tagen eines Monats erscheint deshalb in der Jahrestabelle (Zahlungen → Jahr) im nächsten Monat. Bei 0 ist das abgeschaltet.',
     'Setting saved.' => 'Einstellung gespeichert.',
     'Enter a whole number from 0 to 15.' => 'Eine ganze Zahl von 0 bis 15 eingeben.',
+    'Rent due: %1$s. Still open: %2$s.' => 'Miete fällig: %1$s. Noch offen: %2$s.',
+    'No payment received.' => 'Keine Zahlung eingegangen.',
+    'rent still open for %1$d month: %2$s' => 'Miete noch offen für %1$d Monat: %2$s',
+    'rent still open for %1$d months: %2$s' => 'Miete noch offen für %1$d Monate: %2$s',
+    'Yellow: the rent of that month is not (fully) paid yet. A later payment that makes up for it turns the month back to normal. Rent is due in advance, on the start date and then every month or year, as in the overview; the colouring does not depend on the filters.' => 'Gelb: Die Miete dieses Monats ist noch nicht (vollständig) bezahlt. Eine spätere Zahlung, die sie ausgleicht, stellt den Monat wieder auf normal. Die Miete ist im Voraus fällig, am Starttag und dann jeden Monat bzw. jedes Jahr, wie in der Übersicht; die Färbung hängt nicht von den Filtern ab.',
 ];

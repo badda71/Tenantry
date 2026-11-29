@@ -7,7 +7,7 @@ A small rental manager for one landlord: tenants, rental objects (garages, apart
 - **Tenants and former tenants**, with all payments and a running balance per tenant.
 - **Objects** with rental history and vacancy status, and **contracts** with rent changes from a given date.
 - **Payments** and **overview ledgers** that show who is behind and who is settled.
-- **Year table** (Payments → Year): the payments of one calendar year with objects as rows and months as columns, filterable by free text and source. Payments made in the last days of a month count for the next month (configurable under Settings); a payment that belongs to a tenant but to no contract is divided among the tenant’s objects.
+- **Year table** (Payments → Year): the payments of one calendar year with objects as rows and months as columns, filterable by free text and source. Payments made in the last days of a month count for the next month (configurable under Settings); a payment that belongs to a tenant but to no contract is divided among the tenant’s objects. Months whose rent is not (fully) paid yet are shown in yellow; a later payment that makes up for them turns them back to normal.
 - **Bank import** from the CSV of your online banking: column profiles, matching by regular expressions, review of everything unclear before booking, undo, and automatic ignore rules.
 - **Excel / CSV import** for tenants, objects, contracts and payments (English and German column headers).
 - Searchable drop-downs; a contract chosen in a form sets its tenant, and a tenant limits the contracts offered.

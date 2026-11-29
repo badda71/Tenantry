@@ -88,8 +88,8 @@ const LISTPAGE = 50;   // rows per batch when a list is scrolled
 const NAV = ['overview' => 'Overview', 'tenants' => 'Tenants', 'objects' => 'Objects', 'contracts' => 'Contracts', 'payments' => 'Payments', 'bank' => 'Bank import', 'ignore_rules' => 'Settings'];
 
 const CSS = <<<'CSS'
-:root{--bg:#f2f4f3;--panel:#fff;--ink:#1d2a2e;--mute:#667579;--line:#d9dfdd;--accent:#1d5c73;--bad:#b3322a;--badbg:#f8e4e2;--good:#2b7a4b;--goodbg:#e0f0e6}
-@media(prefers-color-scheme:dark){:root{--bg:#141b1d;--panel:#1c2528;--ink:#e6ecea;--mute:#93a3a7;--line:#2f3c40;--accent:#6bb5d0;--bad:#f08a80;--badbg:#3a2220;--good:#7fd1a0;--goodbg:#1d3427}}
+:root{--bg:#f2f4f3;--panel:#fff;--ink:#1d2a2e;--mute:#667579;--line:#d9dfdd;--accent:#1d5c73;--bad:#b3322a;--badbg:#f8e4e2;--good:#2b7a4b;--goodbg:#e0f0e6;--warnbg:#fbeea6}
+@media(prefers-color-scheme:dark){:root{--bg:#141b1d;--panel:#1c2528;--ink:#e6ecea;--mute:#93a3a7;--line:#2f3c40;--accent:#6bb5d0;--bad:#f08a80;--badbg:#3a2220;--good:#7fd1a0;--goodbg:#1d3427;--warnbg:#51451a}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Avenir Next","Segoe UI",system-ui,sans-serif}
 nav{display:flex;gap:.25rem;align-items:center;flex-wrap:wrap;padding:.5rem 1.25rem;background:var(--panel);border-bottom:1px solid var(--line)}
@@ -186,9 +186,11 @@ main:has(.ytab){max-width:1600px}
 .ytab{font-size:.92rem}.ytab th,.ytab td{padding:.45rem .5rem}.ytab th.num{text-align:right}
 .ytab th:first-child,.ytab td:first-child{position:sticky;left:0;z-index:1;background:var(--panel);box-shadow:1px 0 var(--line);min-width:7.5rem;max-width:15rem;padding-left:.75rem}
 .ytab tfoot td{font-weight:600;border-top:2px solid var(--line)}.ytab td.tot,.ytab th.tot{font-weight:600;border-left:1px solid var(--line)}
-.ytab .neg{color:var(--bad)}
+.ytab .neg{color:var(--bad)}.ytab td.late{background:var(--warnbg)}
+.sw{display:inline-block;width:.9em;height:.9em;background:var(--warnbg);border:1px solid var(--mute);vertical-align:-.1em;margin-right:.35em}
+.ytab .dnote{margin:0 0 .4rem;font-size:.9rem}
 .ytab button.cell{font:inherit;font-variant-numeric:tabular-nums;padding:.1rem .3rem;border-radius:3px;border-color:transparent;background:none;color:var(--ink);text-decoration:underline dotted var(--mute);text-underline-offset:.2em}
-.ytab button.cell:hover{background:var(--bg)}.ytab button.cell[aria-expanded=true]{background:var(--bg);box-shadow:inset 0 0 0 2px var(--accent)}
+.ytab button.cell.nil{text-decoration:none}.ytab button.cell:hover{background:var(--bg)}.ytab button.cell[aria-expanded=true]{background:var(--bg);box-shadow:inset 0 0 0 2px var(--accent)}
 .ytab tr.detail>td{position:static;box-shadow:none;max-width:none;background:var(--bg);padding:.6rem .75rem .9rem}
 .ytab .dd{position:sticky;left:.75rem;width:calc(100vw - 4.5rem);max-width:62rem}
 .ytab .dd h4{margin:.5rem 0 .25rem;font-size:.95rem}.ytab .dd h4:first-child{margin-top:0}
@@ -1535,7 +1537,37 @@ function paySeg(bool $year): string {
 
 function cents(int $c): string { return number_format($c / 100, 2, ',', '.'); }
 
-/** Payments of one calendar year: objects as rows, months as columns, the amount paid in each cell. */
+/** The month after 'YYYY-MM'. */
+function nextYm(string $ym): string {
+    $y = (int)substr($ym, 0, 4); $m = (int)substr($ym, 5, 2);
+    return $m >= 12 ? sprintf('%04d-01', $y + 1) : sprintf('%04d-%02d', $y, $m + 1);
+}
+
+/**
+ * Which rents of a contract are still open? Month by month: a payment first covers the rent due in its month; what is left makes up for
+ * the oldest rents that are still open; what is left after that is credit for the following months. $due and $paid: month => cents.
+ * Returns month => cents still open (only months with something open).
+ */
+function openRent(array $due, array $paid): array {
+    $months = array_merge(array_keys($due), array_keys($paid));
+    if (!$months) return [];
+    $open = []; $credit = 0;
+    for ($ym = min($months), $last = max($months); $ym <= $last; $ym = nextYm($ym)) {
+        $avail = ($paid[$ym] ?? 0) + $credit; $d = $due[$ym] ?? 0;
+        $use = max(0, min($avail, $d));
+        if ($d > $use) $open[$ym] = $d - $use;
+        $avail -= $use;
+        if ($avail > 0) foreach ($open as $k => $v) {
+            $x = min($v, $avail); $avail -= $x;
+            if ($x === $v) unset($open[$k]); else $open[$k] = $v - $x;
+            if ($avail <= 0) break;
+        }
+        $credit = $avail;
+    }
+    return $open;
+}
+
+/** Payments of one calendar year: objects as rows, months as columns, the amount paid in each cell; months with rent still open are marked. */
 function yearView(PDO $pdo): void {
     global $tn;
     $curY = (int)date('Y');
@@ -1576,34 +1608,38 @@ function yearView(PDO $pdo): void {
         if ($ti !== '') { $k = 't' . lc($ti); $labels[$k] = $labels[$k] ?? $ti; return $k; }
         $k = 'c' . $c['id']; $labels[$k] = t('Contract #%d', $c['id']); return $k;
     };
-    $dueM = [];                                                       // contract id => month => rent due in that month
-    $dueIn = function (array $c, string $ym) use (&$dueM, $Y): float {
-        if (!isset($dueM[$c['id']])) {
-            $dueM[$c['id']] = [];
-            foreach (dueDates($c, new DateTimeImmutable($Y . '-12-31')) as $d) { $k = substr($d, 0, 7); $dueM[$c['id']][$k] = ($dueM[$c['id']][$k] ?? 0.0) + feeAt($c, $d); }
+    foreach ($cons as $c) $rowOf($c);                                  // every contract gets its row label
+
+    // rent due per contract and month: all of it (to place payments), and only what is due by today (to find what is open)
+    $todayStr = date('Y-m-d');
+    $lastPay = substr((string)$pdo->query('SELECT MAX(pay_date) FROM payments')->fetchColumn(), 0, 10);
+    $cap = (new DateTimeImmutable(max($Y . '-12-31', $todayStr, $lastPay)))->modify('+2 months');
+    $dueM = []; $dueT = [];                                            // contract id => month => cents
+    $sched = function (array $c) use (&$dueM, &$dueT, $cap, $todayStr): void {
+        if (isset($dueM[$c['id']])) return;
+        $dueM[$c['id']] = []; $dueT[$c['id']] = [];
+        foreach (dueDates($c, $cap) as $d) {
+            $k = substr($d, 0, 7); $f = (int)round(feeAt($c, $d) * 100);
+            $dueM[$c['id']][$k] = ($dueM[$c['id']][$k] ?? 0) + $f;
+            if ($d <= $todayStr) $dueT[$c['id']][$k] = ($dueT[$c['id']][$k] ?? 0) + $f;
         }
-        return $dueM[$c['id']][$ym] ?? 0.0;
     };
 
-    $st = $pdo->prepare("SELECT p.id, p.pay_date, p.description, p.amount, COALESCE(p.source,'') AS source, p.tenant_id, p.contract_id, $tn AS tenant
-                         FROM payments p LEFT JOIN tenants t ON t.id=p.tenant_id LEFT JOIN contracts c ON c.id=p.contract_id LEFT JOIN tenants t2 ON t2.id=c.tenant_id
-                         WHERE p.pay_date >= ? AND p.pay_date < ? ORDER BY p.pay_date, p.id");
-    $st->execute([sprintf('%04d-12-01', $Y - 1), sprintf('%04d-01-01', $Y + 1)]);
-    $cell = []; $rsum = []; $msum = []; $total = 0; $ids = [];     // row => month => items; sums in cents
-    foreach ($st->fetchAll() as $p) {
+    // every payment of all years, placed on contracts (needed to see what later payments make up for)
+    $paidC = []; $disp = [];                                           // contract id => month => cents; payments of the shown year
+    foreach ($pdo->query("SELECT p.id, p.pay_date, p.description, p.amount, COALESCE(p.source,'') AS source, p.tenant_id, p.contract_id, $tn AS tenant
+                          FROM payments p LEFT JOIN tenants t ON t.id=p.tenant_id LEFT JOIN contracts c ON c.id=p.contract_id LEFT JOIN tenants t2 ON t2.id=c.tenant_id
+                          ORDER BY p.pay_date, p.id") as $p) {
         $ym = payMonth($p['pay_date'], $nDays);
-        if ((int)substr($ym, 0, 4) !== $Y) continue;                 // belongs to the year before or after
-        $source = trim($p['source']);
-        if ($src === '__none' ? $source !== '' : ($src !== '' && $source !== $src)) continue;
         $amt = (int)round((float)$p['amount'] * 100);
-        $parts = []; $alloc = false;
-        if ($p['contract_id'] !== null && isset($cons[$p['contract_id']])) $parts[$rowOf($cons[$p['contract_id']])] = $amt;
+        $parts = []; $alloc = false;                                   // contract id (or 'none') => cents
+        if ($p['contract_id'] !== null && isset($cons[$p['contract_id']])) $parts[(int)$p['contract_id']] = $amt;
         elseif (!($cs = $p['tenant_id'] !== null ? ($byTenant[$p['tenant_id']] ?? []) : [])) $parts['none'] = $amt;
         else {                                                        // the tenant's payment, but no contract: divide it among the tenant's objects
             $first = $ym . '-01'; $last = $ym . '-31'; $w = [];
             $run = array_values(array_filter($cs, fn($c) => $c['start_date'] <= $last && (!$c['end_date'] || $c['end_date'] >= $first)));
             if ($run) {
-                foreach ($run as $c) { $e = (int)round($dueIn($c, $ym) * 100); if ($e > 0) $w[$c['id']] = $e; }
+                foreach ($run as $c) { $sched($c); $e = $dueM[$c['id']][$ym] ?? 0; if ($e > 0) $w[$c['id']] = $e; }
                 if (!$w) foreach ($run as $c) $w[$c['id']] = (int)round(feeAt($c, $last) * 100);
             } else {                                                  // no contract runs that month: the one(s) closest in time
                 $near = null;
@@ -1613,23 +1649,48 @@ function yearView(PDO $pdo): void {
                     if ($dist === $near) $w[$c['id']] = (int)round(feeAt($c, $c['end_date'] ?: $c['start_date']) * 100);
                 }
             }
-            foreach (splitPayment($amt, $w) as $cid => $part) { $k = $rowOf($cons[$cid]); $parts[$k] = ($parts[$k] ?? 0) + $part; }
+            $parts = splitPayment($amt, $w);
             $alloc = true;
             if ($amt !== 0) $parts = array_filter($parts, fn($v) => $v !== 0);
         }
+        foreach ($parts as $cid => $part) if ($cid !== 'none') $paidC[$cid][$ym] = ($paidC[$cid][$ym] ?? 0) + $part;
+        if ((int)substr($ym, 0, 4) === $Y) $disp[] = [$p, $ym, $amt, $parts, $alloc];
+    }
+
+    // rent still open per row and month (not influenced by the filters): what is due, minus what was paid before, in or after that month
+    $late = []; $openSum = 0; $openN = 0;                              // row => month of the shown year => [due, open] in cents
+    foreach ($cons as $cid => $c) {
+        $sched($c);
+        if (!$dueT[$cid]) continue;
+        $open = openRent($dueM[$cid], $paidC[$cid] ?? []); $k = $rowOf($c);   // the rents to come are part of the calculation: a payment first covers its own month
+        foreach ($dueT[$cid] as $ym => $d) if ((int)substr($ym, 0, 4) === $Y) { $late[$k][$ym]['due'] = ($late[$k][$ym]['due'] ?? 0) + $d; $late[$k][$ym]['open'] = $late[$k][$ym]['open'] ?? 0; }
+        foreach ($open as $ym => $v) if ((int)substr($ym, 0, 4) === $Y && isset($dueT[$cid][$ym])) { $late[$k][$ym]['open'] += $v; $openSum += $v; $openN++; }   // only rents that are due by today
+    }
+
+    // the cells: payments of the shown year, after the filters
+    $cell = []; $rsum = []; $msum = []; $total = 0; $ids = [];         // row => month => items; sums in cents
+    foreach ($disp as [$p, $ym, $amt, $parts, $alloc]) {
+        $source = trim($p['source']);
+        if ($src === '__none' ? $source !== '' : ($src !== '' && $source !== $src)) continue;
+        $byRow = [];
+        foreach ($parts as $cid => $part) { $k = $cid === 'none' ? 'none' : $rowOf($cons[$cid]); $byRow[$k] = ($byRow[$k] ?? 0) + $part; }
         $base = lc(dmy($p['pay_date']) . ' ' . $p['pay_date'] . ' ' . $p['tenant'] . ' ' . $p['description'] . ' ' . $source . ' ' . sprintf('%.2f', $p['amount']) . ' ' . str_replace('.', ',', sprintf('%.2f', $p['amount'])));
-        foreach ($parts as $k => $part) {
+        foreach ($byRow as $k => $part) {
             $hay = $base . ' ' . lc($labels[$k]);
             foreach ($words as $wd) if (strpos($hay, $wd) === false) continue 2;
             $cell[$k][$ym][] = ['id' => (int)$p['id'], 'date' => $p['pay_date'], 'tenant' => $p['tenant'], 'desc' => $p['description'], 'src' => $source, 'share' => $part, 'full' => $amt,
-                                'alloc' => $alloc && count($parts) > 0, 'shift' => substr($p['pay_date'], 0, 7) !== $ym];
+                                'alloc' => $alloc, 'shift' => substr($p['pay_date'], 0, 7) !== $ym];
             $rsum[$k][$ym] = ($rsum[$k][$ym] ?? 0) + $part; $msum[$ym] = ($msum[$ym] ?? 0) + $part; $total += $part; $ids[$p['id']] = true;
         }
     }
 
+    $isLate = fn(string $k, string $ym): bool => ($late[$k][$ym]['open'] ?? 0) > 0;
     $rows = [];
     foreach ($objs as $ob) $rows[] = 'o' . $ob['id'];
-    $extra = array_values(array_filter(array_keys($cell), fn($k) => $k[0] !== 'o' && $k !== 'none'));
+    $extra = [];
+    foreach ([array_keys($cell), array_keys($late)] as $ks) foreach ($ks as $k) if ($k[0] !== 'o' && $k !== 'none' && !in_array($k, $extra, true)) {
+        if (isset($cell[$k]) || array_filter(array_keys($late[$k] ?? []), fn($ym) => $isLate($k, $ym))) $extra[] = $k;
+    }
     usort($extra, fn($a, $b) => strnatcmp(sortKey($labels[$a]), sortKey($labels[$b])) ?: strcmp($a, $b));
     $rows = array_merge($rows, $extra);
     if (isset($cell['none'])) $rows[] = 'none';
@@ -1648,35 +1709,50 @@ function yearView(PDO $pdo): void {
     echo '<div class="ynav"><a class="btn" href="' . $u($Y - 1) . '" aria-label="' . h(t('Previous year')) . '">‹ ' . ($Y - 1) . '</a><b>' . $Y . '</b>'
        . '<a class="btn" href="' . $u($Y + 1) . '" aria-label="' . h(t('Next year')) . '">' . ($Y + 1) . ' ›</a>'
        . ($Y !== $curY ? ' <a class="btn" href="' . $u($curY) . '">' . h(t('This year')) . '</a>' : '') . '</div>';
-    echo '<p class="note" style="margin:.25rem 0 .75rem">' . h(tn($nPay, '%d payment', '%d payments', $nPay)) . ' · ' . h(t('total')) . ' ' . h(money($total / 100)) . '</p>';
+    echo '<p class="note" style="margin:.25rem 0 .75rem">' . h(tn($nPay, '%d payment', '%d payments', $nPay)) . ' · ' . h(t('total')) . ' ' . h(money($total / 100))
+       . ($openN ? ' · <span class="sw"></span>' . h(tn($openN, 'rent still open for %1$d month: %2$s', 'rent still open for %1$d months: %2$s', $openN, money($openSum / 100))) : '') . '</p>';
     if (!$rows) { echo '<p class="empty">' . h(t('No payments in %d.', $Y)) . '</p>'; return; }
 
     $o = '<div class="scroll"><table class="ytab"><thead><tr><th scope="col">' . h(t('Object')) . '</th>';
     for ($m = 1; $m <= 12; $m++) $o .= '<th scope="col" class="num" title="' . h($full[$m - 1] . ' ' . $Y) . '">' . h($short[$m - 1]) . '</th>';
     $o .= '<th scope="col" class="num tot">' . h(t('Total')) . '</th></tr></thead><tbody>';
-    $btn = fn(string $id, string $m, int $v) => '<button type="button" class="cell" data-m="' . $m . '" aria-expanded="false" aria-controls="' . $id . '">' . cents($v) . '</button>';
+    $btn = fn(string $id, string $m, string $text, string $title = '') => '<button type="button" class="cell' . ($text === '–' ? ' nil' : '') . '" data-m="' . $m . '" aria-expanded="false" aria-controls="' . $id . '"' . ($title !== '' ? ' title="' . h($title) . '"' : '') . '>' . h($text) . '</button>';
+    $dueTxt = function (string $k, string $ym) use ($late): string {       // "Rent due …, still open …" for a month of a row
+        $d = $late[$k][$ym]['due'] ?? 0; $op = $late[$k][$ym]['open'] ?? 0;
+        return $op > 0 ? t('Rent due: %1$s. Still open: %2$s.', money($d / 100), money($op / 100)) : '';
+    };
     foreach ($rows as $n => $k) {
-        $id = 'yd-' . $n; $has = isset($cell[$k]);
+        $id = 'yd-' . $n; $items = isset($cell[$k]);
+        $lm = array_values(array_filter(array_keys($late[$k] ?? []), fn($ym) => $isLate($k, $ym)));
+        $has = $items || $lm;
         $o .= '<tr><td>' . h($labels[$k]) . '</td>';
         for ($m = 1; $m <= 12; $m++) {
-            $ym = sprintf('%04d-%02d', $Y, $m); $v = $rsum[$k][$ym] ?? null;
-            $o .= isset($cell[$k][$ym]) ? '<td class="num' . ($v < 0 ? ' neg' : '') . '">' . $btn($id, $ym, $v) . '</td>' : '<td class="num mute">–</td>';
+            $ym = sprintf('%04d-%02d', $Y, $m); $v = $rsum[$k][$ym] ?? null; $lt = $isLate($k, $ym);
+            $tip = $lt ? $dueTxt($k, $ym) : '';
+            if (isset($cell[$k][$ym])) $o .= '<td class="num' . ($v < 0 ? ' neg' : '') . ($lt ? ' late' : '') . '">' . $btn($id, $ym, cents($v), $tip) . '</td>';
+            elseif ($lt) $o .= '<td class="num late">' . $btn($id, $ym, '–', t('No payment received.') . ' ' . $tip) . '</td>';
+            else $o .= '<td class="num mute">–</td>';
         }
         $rt = array_sum($rsum[$k] ?? []);
-        $o .= $has ? '<td class="num tot' . ($rt < 0 ? ' neg' : '') . '">' . $btn($id, 'all', $rt) . '</td></tr>' : '<td class="num tot mute">–</td></tr>';
+        $o .= $items ? '<td class="num tot' . ($rt < 0 ? ' neg' : '') . '">' . $btn($id, 'all', cents($rt)) . '</td></tr>' : '<td class="num tot mute">–</td></tr>';
         if (!$has) continue;
         $o .= '<tr class="detail" id="' . $id . '" hidden><td colspan="14"><div class="dd">';
         for ($m = 1; $m <= 12; $m++) {
             $ym = sprintf('%04d-%02d', $Y, $m);
-            if (empty($cell[$k][$ym])) continue;
-            $o .= '<div class="dm" data-m="' . $ym . '"><h4>' . h($full[$m - 1] . ' ' . $Y) . ' – ' . h($labels[$k]) . '</h4><div class="scroll"><table><thead><tr><th>' . h(t('Date')) . '</th><th>' . h(t('Tenant')) . '</th><th>' . h(t('Description')) . '</th><th>' . h(t('Source')) . '</th><th class="num">' . h(t('Amount')) . '</th><th></th></tr></thead><tbody>';
-            foreach ($cell[$k][$ym] as $it) {
-                $note = ($it['alloc'] ? '<br><small>' . h(t('Part of a payment of %s that is divided among the tenant’s objects.', money($it['full'] / 100))) . '</small>' : '')
-                      . ($it['shift'] ? '<br><small>' . h(t('Paid at the end of the previous month, counts for this month.')) . '</small>' : '');
-                $o .= '<tr><td>' . h(dmy($it['date'])) . '</td><td>' . h($it['tenant']) . '</td><td class="wrap">' . h($it['desc']) . $note . '</td><td>' . h($it['src']) . '</td>'
-                    . '<td class="num' . ($it['share'] < 0 ? ' neg' : '') . '">' . h(money($it['share'] / 100)) . '</td><td class="act"><a href="?p=payments&amp;a=edit&amp;id=' . $it['id'] . '">' . h(t('Edit')) . '</a></td></tr>';
+            if (empty($cell[$k][$ym]) && !$isLate($k, $ym)) continue;
+            $o .= '<div class="dm" data-m="' . $ym . '"><h4>' . h($full[$m - 1] . ' ' . $Y) . ' – ' . h($labels[$k]) . '</h4>';
+            if ($isLate($k, $ym)) $o .= '<p class="dnote">' . h(empty($cell[$k][$ym]) ? t('No payment received.') . ' ' . $dueTxt($k, $ym) : $dueTxt($k, $ym)) . '</p>';
+            if (!empty($cell[$k][$ym])) {
+                $o .= '<div class="scroll"><table><thead><tr><th>' . h(t('Date')) . '</th><th>' . h(t('Tenant')) . '</th><th>' . h(t('Description')) . '</th><th>' . h(t('Source')) . '</th><th class="num">' . h(t('Amount')) . '</th><th></th></tr></thead><tbody>';
+                foreach ($cell[$k][$ym] as $it) {
+                    $note = ($it['alloc'] ? '<br><small>' . h(t('Part of a payment of %s that is divided among the tenant’s objects.', money($it['full'] / 100))) . '</small>' : '')
+                          . ($it['shift'] ? '<br><small>' . h(t('Paid at the end of the previous month, counts for this month.')) . '</small>' : '');
+                    $o .= '<tr><td>' . h(dmy($it['date'])) . '</td><td>' . h($it['tenant']) . '</td><td class="wrap">' . h($it['desc']) . $note . '</td><td>' . h($it['src']) . '</td>'
+                        . '<td class="num' . ($it['share'] < 0 ? ' neg' : '') . '">' . h(money($it['share'] / 100)) . '</td><td class="act"><a href="?p=payments&amp;a=edit&amp;id=' . $it['id'] . '">' . h(t('Edit')) . '</a></td></tr>';
+                }
+                $o .= '</tbody></table></div>';
             }
-            $o .= '</tbody></table></div></div>';
+            $o .= '</div>';
         }
         $o .= '</div></td></tr>';
     }
@@ -1684,7 +1760,8 @@ function yearView(PDO $pdo): void {
     for ($m = 1; $m <= 12; $m++) { $v = $msum[sprintf('%04d-%02d', $Y, $m)] ?? null; $o .= $v === null ? '<td class="num mute">–</td>' : '<td class="num' . ($v < 0 ? ' neg' : '') . '">' . cents($v) . '</td>'; }
     $o .= '<td class="num tot' . ($total < 0 ? ' neg' : '') . '">' . cents($total) . '</td></tr></tfoot></table></div>';
     echo $o;
-    echo '<p class="note">' . h(t('All amounts in %s. Click an amount to see the payments behind it.', $GLOBALS['cfg']['currency'])) . ' '
+    echo '<p class="note"><span class="sw"></span>' . h(t('Yellow: the rent of that month is not (fully) paid yet. A later payment that makes up for it turns the month back to normal. Rent is due in advance, on the start date and then every month or year, as in the overview; the colouring does not depend on the filters.')) . '</p>'
+       . '<p class="note" style="margin-top:.5rem">' . h(t('All amounts in %s. Click an amount to see the payments behind it.', $GLOBALS['cfg']['currency'])) . ' '
        . h($nDays > 0 ? tn($nDays, 'A payment made on the last day of a month counts for the next month, so payments from the end of December appear in January of the following year.', 'A payment made in the last %d days of a month counts for the next month, so payments from the end of December appear in January of the following year.', $nDays)
                        : t('A payment counts for the month of its date.')) . ' <a href="?p=ignore_rules">' . h(t('Change this under Settings.')) . '</a> '
        . h(t('A payment that belongs to a tenant but to no contract is divided among the tenant’s objects so that each gets its rent as closely as possible: whole rents first, a remainder as a partial payment, a surplus in proportion to the rents. Payments without a tenant or contract are shown in the last row.')) . '</p>'
