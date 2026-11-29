@@ -1609,6 +1609,16 @@ function yearView(PDO $pdo): void {
         $k = 'c' . $c['id']; $labels[$k] = t('Contract #%d', $c['id']); return $k;
     };
     foreach ($cons as $c) $rowOf($c);                                  // every contract gets its row label
+    $names = [];                                                       // tenant id => "Last, First"
+    foreach ($pdo->query('SELECT id, last_name, first_name FROM tenants') as $r) $names[$r['id']] = $r['last_name'] . ($r['first_name'] !== null && $r['first_name'] !== '' ? ', ' . $r['first_name'] : '');
+    $who = [];                                                         // row => tenants who rent it in the shown year, in the order of their contracts
+    $yc = $cons;
+    uasort($yc, fn($a, $b) => strcmp($a['start_date'], $b['start_date']) ?: $a['id'] <=> $b['id']);
+    foreach ($yc as $c) {
+        if ($c['start_date'] > $Y . '-12-31' || ($c['end_date'] && $c['end_date'] < $Y . '-01-01') || !isset($names[$c['tenant_id']])) continue;
+        $k = $rowOf($c);
+        if (!in_array($names[$c['tenant_id']], $who[$k] ?? [], true)) $who[$k][] = $names[$c['tenant_id']];
+    }
 
     // rent due per contract and month: all of it (to place payments), and only what is due by today (to find what is open)
     $todayStr = date('Y-m-d');
@@ -1725,7 +1735,7 @@ function yearView(PDO $pdo): void {
         $id = 'yd-' . $n; $items = isset($cell[$k]);
         $lm = array_values(array_filter(array_keys($late[$k] ?? []), fn($ym) => $isLate($k, $ym)));
         $has = $items || $lm;
-        $o .= '<tr><td>' . h($labels[$k]) . '</td>';
+        $o .= '<tr><td>' . h($labels[$k]) . (!empty($who[$k]) ? '<br><small class="who">' . h(implode(' → ', $who[$k])) . '</small>' : '') . '</td>';
         for ($m = 1; $m <= 12; $m++) {
             $ym = sprintf('%04d-%02d', $Y, $m); $v = $rsum[$k][$ym] ?? null; $lt = $isLate($k, $ym);
             $tip = $lt ? $dueTxt($k, $ym) : '';
