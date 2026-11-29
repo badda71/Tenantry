@@ -65,8 +65,11 @@ function fintsNew(PDO $pdo, array $conn, string $pin, ?string $persisted): \Fhp\
     return $f;
 }
 
-/** [headline, details, hint] for something that went wrong. */
-function fintsError(Throwable $e): array {
+/** Codes that only say "something in this message failed" (the line after them is the real reason), so they are left out of the details. */
+const FINTS_WRAPPER_CODES = [9010, 9050, 9800];
+
+/** [headline, details, hint] for something that went wrong. $conn (the connection in use) lets the hint name the bank. */
+function fintsError(Throwable $e, array $conn = []): array {
     $msg = $e->getMessage(); $hint = ''; $head = t('The connection did not work.');
     if ($e instanceof \Fhp\CurlException) {
         $head = t('The bank server could not be reached.');
@@ -82,11 +85,29 @@ function fintsError(Throwable $e): array {
         }
     } elseif ($e instanceof \Fhp\Protocol\ServerException) {
         $head = t('The bank refused the request.');
-        $lines = array_map('strval', array_merge($e->getErrors(), $e->getWarnings()));
+        $all = array_merge($e->getErrors(), $e->getWarnings());
+        $real = array_values(array_filter($all, fn($r) => !in_array($r->rueckmeldungscode, FINTS_WRAPPER_CODES, true)));
+        $lines = array_map(fn($r) => $r->rueckmeldungscode . ': ' . $r->rueckmeldungstext . ($r->rueckmeldungsparameter ? ' [' . implode(', ', $r->rueckmeldungsparameter) . ']' : ''), $real ?: $all);
         $msg = $lines ? implode("\n", $lines) : $msg;
-        $pin = $e->hasError(9931) || $e->hasError(9942) || preg_match('/\bPIN\b|Anmeldename|Benutzerkennung/i', $msg);
-        if ($pin) $hint = t('Check the user ID and the PIN. Every wrong attempt counts towards the lock-out of your online banking, so look carefully before trying again.');
-        elseif (preg_match('/produkt|registr|unbekannt/i', $msg)) $hint = t('If the bank complains about an unknown product or institute: the product registration number may not be active at this bank yet (this can take weeks), or the bank code does not match the URL.');
+        $text = implode(' ', array_map(fn($r) => $r->rueckmeldungstext, $all));
+        if ($e->indicatesLocked()) {
+            $head = t('The bank has locked your online banking access.');
+            $hint = t('This usually happens after too many wrong PIN entries. Have the bank unlock it (in online banking, in the bank’s app or by phone). Trying again does not help until it is unlocked.');
+        } elseif ($e->hasError(9340) && preg_match('/signatur|signature/i', $text)) {
+            // Seen at Commerzbank for a login whose FinTS access had not been activated yet; other banks use the same code for the same situation.
+            $head = t('The bank did not accept the login.');
+            $hint = t('Most likely FinTS access is not switched on for your online banking yet. Many banks make you request it first, in online banking or by phone, and need a day or two to activate it. Also check that the user ID is the one your bank uses for FinTS; it can differ from your website login. Trying again does not help until the bank has activated it.');
+            if (stripos((string)($conn['url'] ?? ''), 'commerzbank') !== false)
+                $hint .= "\n\n" . t('Commerzbank: in online banking, send the request to activate HBCI/FinTS for your authentication method (photoTAN) and wait until it is confirmed. The user ID is your participant number (Teilnehmernummer).');
+        } elseif ($e->indicatesBadLoginData() || preg_match('/\bPIN\b|Anmeldename|Benutzerkennung/i', $text)) {
+            $head = t('The bank does not accept the user ID or the PIN.');
+            $hint = t('Check the user ID and the PIN. Every wrong attempt counts towards the lock-out of your online banking, so look carefully before trying again.');
+        } elseif ($e->indicatesBadTan()) {
+            $head = t('The bank did not accept the TAN.');
+            $hint = t('The TAN may be wrong, already used or too old. Start the test again and enter the new TAN right away.');
+        } elseif (preg_match('/produkt|registr|unbekannt/i', $text)) {
+            $hint = t('If the bank complains about an unknown product or institute: the product registration number may not be active at this bank yet (this can take weeks), or the bank code does not match the URL.');
+        }
     } elseif ($e instanceof \Fhp\Protocol\UnexpectedResponseException) {
         $head = t('The bank answered in a way the library does not understand.');
     } elseif ($e instanceof \Fhp\UnsupportedException) {
@@ -156,7 +177,8 @@ function fintsContinue(\Fhp\FinTs $f, array &$S, ?\Fhp\BaseAction $done): ?\Fhp\
             $a = \Fhp\Action\GetStatementOfAccount::create($x, $from, $to);
             try { $f->execute($a); }
             catch (\Fhp\Protocol\ServerException $e) {   // one account failing should not stop the others
-                $S['res'][$S['idx']]['err'] = fintsError($e)[1];
+                [, $m, $hi] = fintsError($e);
+                $S['res'][$S['idx']]['err'] = $m . ($hi !== '' ? "\n" . $hi : '');
                 if (++$S['idx'] >= count($S['res'])) $S['stage'] = 'done';
                 continue;
             }
@@ -189,10 +211,10 @@ function fintsFinish(PDO $pdo, \Fhp\FinTs $f, array $S, ?\Fhp\BaseAction $need, 
     $ch = fintsChallenge($need->getTanRequest(), $m);
     fintsShow(['kind' => $ch['decoupled'] ? 'decoupled' : 'tan', 'conn' => $conn['id'], 'name' => $conn['name'], 'what' => end($S['tan']), 'ch' => $ch], $S);
 }
-function fintsFail(Throwable $e, int $connId, array $S = []): void {
+function fintsFail(Throwable $e, array $conn, array $S = []): void {
     unset($_SESSION['fints_run']);
-    [$head, $msg, $hint] = fintsError($e);
-    fintsShow(['kind' => 'error', 'conn' => $connId, 'head' => $head, 'msg' => $msg, 'hint' => $hint, 'cls' => get_class($e)], $S + ['log' => []]);
+    [$head, $msg, $hint] = fintsError($e, $conn);
+    fintsShow(['kind' => 'error', 'conn' => (int)$conn['id'], 'name' => $conn['name'], 'head' => $head, 'msg' => $msg, 'hint' => $hint, 'cls' => get_class($e)], $S + ['log' => []]);
 }
 
 /* ====================================================================== POST */
@@ -246,7 +268,7 @@ function fintsPing(string $url): array {
     if ($no === 0) return [t('The server answered (HTTP status %d) and its certificate is trusted. The address is reachable.', $code), '&a=fints', false];
     $e = new \Fhp\CurlException('Failed sending to ' . $url . ': ' . $err, null, $no, ['errno' => $no], $err);
     [$head, $msg, $hint] = fintsError($e);
-    return [$head . "\n" . $msg . ($hint !== '' ? "\n" . $hint : ''), '&a=fints', true];
+    return [$head . ($hint !== '' ? "\n" . $hint : '') . "\n" . $msg, '&a=fints', true];
 }
 
 function fintsRun(PDO $pdo, int $id): void {
@@ -283,7 +305,7 @@ function fintsRun(PDO $pdo, int $id): void {
         }
         $need = fintsContinue($f, $S, null);
         fintsFinish($pdo, $f, $S, $need, $conn);
-    } catch (Throwable $e) { fintsFail($e, $id, $S); }
+    } catch (Throwable $e) { fintsFail($e, $conn, $S); }
 }
 
 function fintsTan(PDO $pdo, bool $decoupled): void {
@@ -306,7 +328,7 @@ function fintsTan(PDO $pdo, bool $decoupled): void {
         } else $f->submitTan($act, $tan);
         $need = fintsContinue($f, $S, $act);
         fintsFinish($pdo, $f, $S, $need, $conn);
-    } catch (Throwable $e) { fintsFail($e, (int)$conn['id'], $S); }
+    } catch (Throwable $e) { fintsFail($e, $conn, $S); }
 }
 
 /* ====================================================================== pages (GET) */
@@ -367,7 +389,7 @@ function fintsForm(PDO $pdo, int $id): void {
        . '<label><span>' . h(t('Bank code (BLZ)')) . '</span><input name="bank_code" id="fblz" value="' . h($c['bank_code']) . '" required inputmode="numeric" maxlength="8" pattern="\d{8}"></label>'
        . '<label><span>' . h(t('User ID')) . '</span><input name="user_id" value="' . h($c['user_id']) . '" required autocomplete="off"></label>'
        . '<label class="wide"><span>' . h(t('FinTS address (URL)')) . '</span><input name="url" id="furl" value="' . h($c['url']) . '" required type="url" placeholder="https://"></label>'
-       . '<p class="note wide" style="margin:0">' . h(t('User ID: the login name of your online banking (HypoVereinsbank: the direct banking number; Commerzbank: the participant number). Bank code: for HypoVereinsbank 70020270; for Commerzbank the bank code inside your IBAN (digits 5 to 12). For other banks see the list of FinTS addresses at hbci-zka.de.')) . '</p>'
+       . '<p class="note wide" style="margin:0">' . h(t('User ID: the login name of your online banking (HypoVereinsbank: the direct banking number; Commerzbank: the participant number). Bank code: for HypoVereinsbank 70020270; for Commerzbank the bank code inside your IBAN (digits 5 to 12). For other banks see the list of FinTS addresses at hbci-zka.de.')) . ' ' . h(t('Many banks only allow FinTS after you have requested it in your online banking, and need a day or two to activate it. Commerzbank: request HBCI/FinTS for your authentication method (photoTAN) before the first test.')) . '</p>'
        . '<div class="btns"><button class="primary">' . h(t('Save')) . '</button><a class="btn" href="?p=bank&amp;a=fints">' . h(t('Cancel')) . '</a></div></form>'
        . '<script>(function(){var P=' . json_encode(FINTS_PRESETS, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP) . ',s=document.getElementById("fpre");'
        . 's.addEventListener("change",function(){var p=P[s.value];if(!p)return;var n=document.getElementById("fname");if(!n.value)n.value=p[0];'
@@ -390,7 +412,9 @@ function fintsResult(PDO $pdo): void {
     $cancel = '<form method="post" class="inline" action="?p=bank&amp;a=fints_cancel">' . csrf() . '<button>' . h(t('Cancel')) . '</button></form>';
     echo '<div class="bar"><h1>' . h(t('Test: %s', (string)($v['name'] ?? ''))) . '</h1><a class="btn" href="?p=bank&amp;a=fints">' . h(t('Back to the connections')) . '</a></div>';
     if ($k === 'error') {
-        echo '<div class="errs"><b>' . h($v['head']) . '</b><br>' . nl2br(h($v['msg'])) . ($v['hint'] !== '' ? '<p style="margin:.5rem 0 0">' . h($v['hint']) . '</p>' : '') . '</div>'
+        echo '<div class="errs"><b>' . h($v['head']) . '</b>'
+           . ($v['hint'] !== '' ? '<p style="margin:.5rem 0 0">' . nl2br(h($v['hint'])) . '</p>' : '')
+           . ($v['msg'] !== '' ? '<p style="margin:.75rem 0 0;font-size:.9rem"><b>' . h(t('Details')) . '</b><br>' . nl2br(h($v['msg'])) . '</p>' : '') . '</div>'
            . '<p class="mute" style="font-size:.9rem">' . h($v['cls']) . '</p>';
     } elseif ($k === 'modes' || $k === 'media') {
         echo '<form method="post" class="form" action="' . $act . '">' . csrf();
