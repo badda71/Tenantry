@@ -1,8 +1,9 @@
 <?php
-// Bank connection through FinTS/HBCI – step 1: connection settings and a test page. Included by index.php (functions only).
+// Bank connection through FinTS/HBCI: connection settings, a test page, and "Fetch from bank". Included by index.php (functions only).
 // Needs PHP 8.0+ with curl and mbstring. The FinTS library (nemiah/phpFinTS) is bundled in lib/, so no Composer is needed.
-// Nothing here books or imports anything: the test only logs in, lists the accounts and shows the last 30 days of bookings.
-// The bank PIN is never stored. It is typed for every test (and again with the TAN, because the library does not keep it).
+// The test only logs in, lists the accounts and shows the last 30 days of bookings. The fetch stores the new bookings of the chosen
+// accounts as an open import of the bank import (bank.php), where they are checked before anything is booked.
+// The bank PIN is never stored. It is typed for every test or fetch (and again with the TAN, because the library does not keep it).
 
 const FINTS_PRESETS = [
     'hvb' => ['HypoVereinsbank', '70020270', 'https://hbci-01.hypovereinsbank.de/bank/hbci'],
@@ -12,6 +13,9 @@ const FINTS_DAYS = 30;        // how far back the test asks for bookings
 const FINTS_MAXACC = 6;       // accounts tested per run
 const FINTS_ROWS = 15;        // bookings shown per account
 const FINTS_WAIT = 900;       // seconds a pending TAN stays valid in the session
+const FINTS_FIRST_DAYS = 30;  // first fetch of an account: this many days back
+const FINTS_OVERLAP = 7;      // later fetches start this many days before the previous one (bookings that are already known are skipped)
+const FINTS_MAXKNOWN = 30;    // accounts remembered per connection
 
 /* ====================================================================== helpers */
 
@@ -33,6 +37,29 @@ function fintsConn(PDO $pdo, int $id): ?array {
     return $st->fetch() ?: null;
 }
 function fintsConns(PDO $pdo): array { return $pdo->query('SELECT * FROM fints_conn ORDER BY name')->fetchAll(); }
+
+/** Identifies an account: its IBAN, or the account number when the bank gives no IBAN. */
+function fintsKey(\Fhp\Model\SEPAAccount $x): string { return (string)($x->getIban() ?: $x->getAccountNumber()); }
+/** Accounts of a connection as remembered: [['key', 'iban', 'name', 'label', 'on' => selected for import, 'last' => day of the last fetch]]. */
+function fintsStored(array $conn): array {
+    $a = json_decode((string)($conn['accounts'] ?? ''), true);
+    return is_array($a) ? $a : [];
+}
+function fintsSaveStored(PDO $pdo, int $id, array $accounts): void {
+    $pdo->prepare('UPDATE fints_conn SET accounts=? WHERE id=?')->execute([json_encode(array_values($accounts), JSON_UNESCAPED_UNICODE), $id]);
+}
+/** Remembers the accounts the bank lists and keeps the choices made before (selected, label, last fetch). Returns the stored list. */
+function fintsRemember(PDO $pdo, array $conn, array $found): array {
+    $old = []; foreach (fintsStored($conn) as $a) $old[$a['key']] = $a;
+    $found = array_slice($found, 0, FINTS_MAXKNOWN); $n = count($found); $out = [];
+    foreach ($found as $f) {
+        $o = $old[$f['key']] ?? null;
+        $label = $n === 1 ? $conn['name'] : $conn['name'] . ' · ' . ($f['name'] !== '' ? $f['name'] : '…' . substr($f['key'], -4));
+        $out[] = ['key' => $f['key'], 'iban' => $f['iban'], 'name' => $f['name'], 'label' => $o['label'] ?? $label, 'on' => !empty($o['on']), 'last' => $o['last'] ?? ''];
+    }
+    fintsSaveStored($pdo, (int)$conn['id'], $out);
+    return $out;
+}
 
 /** In-memory log of everything the library says (it masks user name and PIN itself). */
 function fintsLogger(): object {
@@ -140,11 +167,20 @@ function fintsAccounts(array $S): array { return $S['acc'] !== '' ? unserialize(
 /** Handles the result of the action that just completed (after a TAN or right away) and moves to the next stage. */
 function fintsAfter(array &$S, \Fhp\BaseAction $a): void {
     if ($S['stage'] === 'login') { $S['stage'] = 'accounts'; return; }
+    $fetch = ($S['mode'] ?? 'test') === 'fetch';
     if ($S['stage'] === 'accounts') {
-        $acc = array_slice(array_values($a->getAccounts()), 0, FINTS_MAXACC);
+        $all = array_values($a->getAccounts());
+        $S['found'] = array_map(fn($x) => ['key' => fintsKey($x), 'iban' => (string)$x->getIban(), 'name' => (string)($x->getProductName() ?: $x->getName())], $all);
+        $acc = $fetch ? array_values(array_filter($all, fn($x) => in_array(fintsKey($x), $S['sel'], true))) : array_slice($all, 0, FINTS_MAXACC);
         $S['acc'] = serialize($acc); $S['idx'] = 0; $S['stage'] = $acc ? 'stmt' : 'done';
         foreach ($acc as $x) $S['res'][] = ['iban' => (string)$x->getIban(), 'bic' => (string)$x->getBic(), 'name' => (string)($x->getProductName() ?: $x->getName()), 'number' => (string)$x->getAccountNumber(),
-                                            'err' => '', 'n' => 0, 'in' => 0.0, 'out' => 0.0, 'rows' => []];
+                                            'err' => '', 'n' => 0, 'in' => 0.0, 'out' => 0.0, 'rows' => [], 'key' => fintsKey($x), 'ent' => [], 'from' => ''];
+        return;
+    }
+    if ($fetch) {   // keep every booking, in the form the bank import stores it
+        $S['res'][$S['idx']]['ent'] = fintsEntries($a->getStatement(), (string)$S['res'][$S['idx']]['key']);
+        $S['res'][$S['idx']]['n'] = count($S['res'][$S['idx']]['ent']);
+        if (++$S['idx'] >= count($S['res'])) $S['stage'] = 'done';
         return;
     }
     $r = &$S['res'][$S['idx']]; $rows = [];
@@ -165,15 +201,70 @@ function fintsAfter(array &$S, \Fhp\BaseAction $a): void {
     if (++$S['idx'] >= count($S['res'])) $S['stage'] = 'done';
 }
 
-/** Runs the test as far as it goes. Returns the action that needs a TAN, or null when the whole test is finished. */
+/** The bookings of a statement as entries for the bank import: [date, amount, cols (name, IBAN, purpose, booking type), descr, fp]. */
+function fintsEntries(\Fhp\Model\StatementOfAccount\StatementOfAccount $st, string $own): array {
+    $safe = function (callable $g, $d = '') { try { return $g(); } catch (Error $e) { return $d; } };   // the library leaves fields unset when the bank sends nothing
+    $out = []; $seen = [];
+    foreach ($st->getStatements() as $day) foreach ($day->getTransactions() as $t) {
+        $date = ($safe(fn() => $t->getBookingDate(), null) ?? $safe(fn() => $t->getValutaDate(), null))?->format('Y-m-d');
+        if ($date === null) continue;
+        $amt = abs($safe(fn() => $t->getAmount(), 0.0)) * ($safe(fn() => $t->getCreditDebit()) === \Fhp\Model\StatementOfAccount\Transaction::CD_DEBIT ? -1 : 1);
+        if ($safe(fn() => $t->isStorno(), false)) $amt = -$amt;   // a reversal ("RC"/"RD") cancels the booking it refers to
+        $amt = round($amt, 2);
+        $name = squash((string)$safe(fn() => $t->getName())); $iban = squash((string)$safe(fn() => $t->getAccountNumber()));
+        $purpose = squash((string)($safe(fn() => $t->getMainDescription()) ?: ($safe(fn() => $t->getDescription1()) . ' ' . $safe(fn() => $t->getDescription2()))));
+        $type = squash((string)$safe(fn() => $t->getBookingText()));
+        $cols = [$name, $iban, $purpose, $type];   // fixed positions: the pattern suggestions of the review compare columns
+        // The fingerprint recognises a booking that is fetched again. Two identical bookings on one day stay two entries.
+        $base = 'fints|' . $own . '|' . $date . '|' . number_format($amt, 2, '.', '') . '|' . lc(implode('|', $cols));
+        $seen[$base] = ($seen[$base] ?? 0) + 1;
+        $dv = array_values(array_filter([$name, $purpose], fn($v) => $v !== ''));
+        $out[] = ['date' => $date, 'amount' => $amt, 'cols' => $cols, 'descr' => scut(implode(' | ', $dv), 300) ?: ($type ?: 'Bank entry'), 'fp' => sha1($base . '#' . $seen[$base])];
+    }
+    return $out;
+}
+
+/** Marks entries that look like a payment which is already booked (typically from an earlier CSV import of the same account), so they are not booked twice unseen. */
+function fintsFlagDuplicates(PDO $pdo, array $entries): array {
+    $tok = function (string $s): array {
+        $w = preg_split('/[^\p{L}\p{N}]+/u', lc($s), -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        return array_values(array_unique(array_filter($w, fn($x) => mb_strlen($x) >= 3)));
+    };
+    $st = $pdo->prepare('SELECT pay_date, description, amount FROM payments WHERE pay_date BETWEEN ? AND ? AND ABS(amount - ?) < 0.005');
+    foreach ($entries as &$e) {
+        $day = new DateTimeImmutable($e['date']);
+        $st->execute([$day->modify('-3 days')->format('Y-m-d'), $day->modify('+3 days')->format('Y-m-d'), $e['amount']]);
+        $mine = $tok(implode(' ', $e['cols']));
+        foreach ($st->fetchAll() as $p) {
+            $theirs = $tok((string)$p['description']);
+            if ($theirs && count(array_intersect($theirs, $mine)) / count($theirs) >= 0.6) {   // same amount within 3 days and mostly the same words
+                $e['note'] = t('Possible duplicate: a payment of %1$s on %2$s is already booked. If it is the same payment, choose “Ignore” and untick “Remember”.', money($p['amount']), dmy($p['pay_date']));
+                break;
+            }
+        }
+    }
+    unset($e);
+    return $entries;
+}
+
+/** First day to ask for: the one typed in, else a few days before the last fetch of this account, else the last 30 days. */
+function fintsFrom(array $S, string $key): string {
+    if (($S['from'] ?? '') !== '') return $S['from'];
+    $last = (string)($S['meta'][$key]['last'] ?? '');
+    return date('Y-m-d', strtotime($last !== '' ? $last . ' -' . FINTS_OVERLAP . ' days' : '-' . FINTS_FIRST_DAYS . ' days'));
+}
+
+/** Runs the test or the fetch as far as it goes. Returns the action that needs a TAN, or null when everything is finished. */
 function fintsContinue(\Fhp\FinTs $f, array &$S, ?\Fhp\BaseAction $done): ?\Fhp\BaseAction {
     if ($done !== null) fintsAfter($S, $done);
+    $fetch = ($S['mode'] ?? 'test') === 'fetch';
     $to = new DateTimeImmutable('today'); $from = $to->modify('-' . FINTS_DAYS . ' days');
     while ($S['stage'] !== 'done') {
         if ($S['stage'] === 'login') { $a = $f->login(); $what = t('Login'); }
         elseif ($S['stage'] === 'accounts') { $a = \Fhp\Action\GetSEPAAccounts::create(); $f->execute($a); $what = t('Account list'); }
         else {
-            $x = fintsAccounts($S)[$S['idx']]; $what = t('Bookings of %s', $S['res'][$S['idx']]['iban']);
+            $x = fintsAccounts($S)[$S['idx']]; $what = t('Bookings of %s', $S['res'][$S['idx']]['iban'] ?: $S['res'][$S['idx']]['number']);
+            if ($fetch) { $S['res'][$S['idx']]['from'] = fintsFrom($S, (string)$S['res'][$S['idx']]['key']); $from = new DateTimeImmutable($S['res'][$S['idx']]['from']); }
             $a = \Fhp\Action\GetStatementOfAccount::create($x, $from, $to);
             try { $f->execute($a); }
             catch (\Fhp\Protocol\ServerException $e) {   // one account failing should not stop the others
@@ -193,7 +284,7 @@ function fintsContinue(\Fhp\FinTs $f, array &$S, ?\Fhp\BaseAction $done): ?\Fhp\
 
 /** Stores what the next page should show and goes there. */
 function fintsShow(array $view, ?array $S = null): void {
-    if ($S !== null) { fintsKeepLog($S); $view['log'] = $S['log']; }
+    if ($S !== null) { fintsKeepLog($S); $view['log'] = $S['log']; $view['mode'] ??= $S['mode'] ?? 'test'; }
     $_SESSION['fints_view'] = $view;
     go('bank', '', '&a=fints_result');
 }
@@ -201,6 +292,8 @@ function fintsShow(array $view, ?array $S = null): void {
 function fintsFinish(PDO $pdo, \Fhp\FinTs $f, array $S, ?\Fhp\BaseAction $need, array $conn): void {
     if ($need === null) {
         unset($_SESSION['fints_run']);
+        if (($S['mode'] ?? 'test') === 'fetch') fintsStage($pdo, $conn, $S);   // hands the bookings to the bank import and redirects
+        if ($S['found']) fintsRemember($pdo, $conn, $S['found']);               // a test also teaches the accounts of the bank
         $bank = ''; try { $bank = (string)$f->getBpd()->getBankName(); } catch (Throwable $e) {}
         $m = null; try { $m = $f->getSelectedTanMode(); } catch (Throwable $e) {}
         fintsShow(['kind' => 'done', 'conn' => $conn['id'], 'name' => $conn['name'], 'bank' => $bank, 'mode' => $m ? $m->getName() : '', 'tan' => $S['tan'], 'res' => $S['res'], 'days' => FINTS_DAYS], $S);
@@ -211,6 +304,34 @@ function fintsFinish(PDO $pdo, \Fhp\FinTs $f, array $S, ?\Fhp\BaseAction $need, 
     $ch = fintsChallenge($need->getTanRequest(), $m);
     fintsShow(['kind' => $ch['decoupled'] ? 'decoupled' : 'tan', 'conn' => $conn['id'], 'name' => $conn['name'], 'what' => end($S['tan']), 'ch' => $ch], $S);
 }
+/** After a fetch: stores the bookings of every chosen account as an open import and goes to its review (or to the bank import page). Never returns. */
+function fintsStage(PDO $pdo, array $conn, array $S): void {
+    $id = (int)$conn['id'];
+    $stored = $S['found'] ? fintsRemember($pdo, $conn, $S['found']) : fintsStored($conn);
+    if (!$S['sel']) {   // first fetch: only the accounts were looked up
+        $n = count($S['found']);
+        go('bank', $n ? tn($n, 'The bank lists %d account. Tick the ones to import below, then fetch again.', 'The bank lists %d accounts. Tick the ones to import below, then fetch again.', $n) : t('The bank listed no accounts for this user.'), '&a=fints', $n === 0);
+    }
+    $today = date('Y-m-d'); $msgs = []; $ids = []; $warn = false; $okKeys = [];
+    foreach ($S['res'] as $r) {
+        $label = (string)($S['meta'][$r['key']]['label'] ?? $conn['name']);
+        if ($r['err'] !== '') { $msgs[] = $label . ': ' . $r['err']; $warn = true; continue; }
+        $ent = fintsFlagDuplicates($pdo, $r['ent']);
+        $res = bankStage($pdo, $ent, [], t('Bank fetch %1$s – %2$s', dmy($r['from']), dmy($today)), $label);
+        $okKeys[] = $r['key'];
+        if ($res['read'] === 0) { $msgs[] = $label . ': ' . t('no bookings in this period.'); continue; }
+        $flagged = 0;
+        if ($res['id']) { $q = $pdo->prepare('SELECT COUNT(*) FROM bank_rows WHERE import_id=? AND note IS NOT NULL'); $q->execute([$res['id']]); $flagged = (int)$q->fetchColumn(); }
+        $msgs[] = $label . ': ' . t('%1$s fetched, %2$d new', plural($res['read'], 'booking', 'bookings'), $res['new']) . ($res['known'] ? ', ' . t('%d already known (skipped)', $res['known']) : '') . '.'
+                . ($flagged ? ' ' . tn($flagged, '%d looks like a payment that is already booked and waits for your decision.', '%d look like payments that are already booked and wait for your decision.', $flagged) : '');
+        if ($res['id']) $ids[] = $res['id'];
+    }
+    foreach ($stored as &$a) if (in_array($a['key'], $okKeys, true)) $a['last'] = $today;   // the next fetch starts from here (minus a few days of overlap)
+    unset($a);
+    fintsSaveStored($pdo, $id, $stored);
+    go('bank', implode("\n", $msgs), count($ids) === 1 ? '&a=review&imp=' . $ids[0] : '', $warn);
+}
+
 function fintsFail(Throwable $e, array $conn, array $S = []): void {
     unset($_SESSION['fints_run']);
     [$head, $msg, $hint] = fintsError($e, $conn);
@@ -252,9 +373,22 @@ function fintsPost(PDO $pdo, string $a): void {
         if ($why = fintsReady()) go('bank', $why, $back, true);
         go('bank', ...fintsPing($c['url']));
     case 'fints_cancel':
+        $fm = ($_SESSION['fints_run']['mode'] ?? $_SESSION['fints_view']['mode'] ?? 'test') === 'fetch';
         unset($_SESSION['fints_run'], $_SESSION['fints_view']);
-        go('bank', t('Test cancelled.'), $back);
+        go('bank', $fm ? t('Fetch cancelled.') : t('Test cancelled.'), $fm ? '' : $back);
+    case 'fints_accounts':   // which accounts of this bank are imported, and how they are labelled (the label becomes the "Source" of the payments)
+        $c = fintsConn($pdo, $id) ?: go('bank', t('Record not found.'), $back, true);
+        $on = array_map('strval', (array)($_POST['on'] ?? [])); $labels = (array)($_POST['label'] ?? []);
+        $acc = fintsStored($c);
+        foreach ($acc as &$x) {
+            $x['on'] = in_array($x['key'], $on, true);
+            $l = trim((string)($labels[$x['key']] ?? '')); if ($l !== '') $x['label'] = mb_substr($l, 0, 60);
+        }
+        unset($x);
+        fintsSaveStored($pdo, $id, $acc);
+        go('bank', t('Accounts saved.'), $back);
     case 'fints_run': fintsRun($pdo, $id);
+    case 'fints_fetch': fintsRun($pdo, $id, 'fetch');
     case 'fints_tan': case 'fints_confirm': fintsTan($pdo, $a === 'fints_confirm');
     }
 }
@@ -271,16 +405,28 @@ function fintsPing(string $url): array {
     return [$head . ($hint !== '' ? "\n" . $hint : '') . "\n" . $msg, '&a=fints', true];
 }
 
-function fintsRun(PDO $pdo, int $id): void {
-    $back = '&a=fints';
+/** $mode 'test': log in, list the accounts, show the last bookings. 'fetch': store the new bookings of the chosen accounts as an import. */
+function fintsRun(PDO $pdo, int $id, string $mode = 'test'): void {
+    $fetch = $mode === 'fetch';
+    $back = $fetch ? '' : '&a=fints';   // a fetch starts on the bank import page, so its problems are shown there
     $conn = fintsConn($pdo, $id) ?: go('bank', t('Record not found.'), $back, true);
     if ($why = fintsReady()) go('bank', $why, $back, true);
-    if (fintsProduct($pdo) === '') go('bank', t('Enter the FinTS product registration number first.'), $back, true);
+    if (fintsProduct($pdo) === '') go('bank', t('Enter the FinTS product registration number first.'), '&a=fints', true);
     $pin = (string)($_POST['pin'] ?? '');
     if ($pin === '') go('bank', t('Enter your bank PIN.'), $back, true);
+    $S = ['conn' => $id, 'stage' => 'login', 'idx' => 0, 'acc' => '', 'res' => [], 'tan' => [], 'log' => [], 'mode' => $mode, 'found' => [], 'sel' => [], 'meta' => [], 'from' => ''];
+    if ($fetch) {
+        if ($conn['tan_mode'] === null) go('bank', t('Run the test for this connection first. It also chooses the TAN method.'), '&a=fints', true);
+        $from = trim((string)($_POST['from'] ?? ''));
+        if ($from !== '') {
+            $d = DateTime::createFromFormat('Y-m-d', $from);
+            if (!$d || $d->format('Y-m-d') !== $from || $from > date('Y-m-d')) go('bank', t('Enter a valid start date that is not in the future, or leave it empty.'), $back, true);
+            $S['from'] = $from;
+        }
+        foreach (fintsStored($conn) as $a) if (!empty($a['on'])) { $S['sel'][] = $a['key']; $S['meta'][$a['key']] = ['label' => $a['label'], 'last' => $a['last'] ?? '']; }
+    }
     unset($_SESSION['fints_run'], $_SESSION['fints_view']);
     set_time_limit(240);
-    $S = ['conn' => $id, 'stage' => 'login', 'idx' => 0, 'acc' => '', 'res' => [], 'tan' => [], 'log' => []];
     try {
         $f = fintsNew($pdo, $conn, $pin, null);
         if ($conn['tan_mode'] === null) {                // first time: the user chooses the TAN method (and device)
@@ -310,7 +456,7 @@ function fintsRun(PDO $pdo, int $id): void {
 
 function fintsTan(PDO $pdo, bool $decoupled): void {
     $run = $_SESSION['fints_run'] ?? null;
-    if (!$run || time() - $run['time'] > FINTS_WAIT) { unset($_SESSION['fints_run']); go('bank', t('The test is no longer waiting for a TAN. Start it again.'), '&a=fints', true); }
+    if (!$run || time() - $run['time'] > FINTS_WAIT) { unset($_SESSION['fints_run']); go('bank', t('Nothing is waiting for a TAN any more. Start again.'), '&a=fints', true); }
     $conn = fintsConn($pdo, (int)$run['S']['conn']) ?: go('bank', t('Record not found.'), '&a=fints', true);
     if ($why = fintsReady()) go('bank', $why, '&a=fints', true);
     $pin = (string)($_POST['pin'] ?? ''); $tan = trim((string)($_POST['tan'] ?? ''));
@@ -343,7 +489,7 @@ function fintsPage(PDO $pdo, string $a): void {
 function fintsOverview(PDO $pdo): void {
     $why = fintsReady(); $prod = fintsProduct($pdo); $mark = fn(bool $ok) => $ok ? '<span style="color:var(--good)">✓</span>' : '<span class="flag">✗</span>';
     echo '<div class="bar"><h1>' . h(t('Bank connection (FinTS)')) . '</h1><a class="btn" href="?p=bank">' . h(t('Back to the bank import')) . '</a></div>'
-       . '<p class="note">' . h(t('First step towards fetching payments straight from the bank: set up the connection here and test it. The test only logs in, lists the accounts and shows the last %d days of bookings. Nothing is imported or booked. Your bank PIN is never stored: you type it for every test.', FINTS_DAYS)) . '</p>';
+       . '<p class="note">' . h(t('Set up the connection to your bank here and test it. The test only logs in, lists the accounts and shows the last %d days of bookings; nothing is imported. The bookings are fetched on the Bank import page. Your bank PIN is never stored: you type it for every test or fetch.', FINTS_DAYS)) . '</p>';
     echo '<div class="card"><h3>' . h(t('Requirements')) . '</h3><table><tbody>'
        . '<tr><td>' . $mark(PHP_VERSION_ID >= 80000) . '</td><td>' . h(t('PHP 8.0 or newer')) . '</td><td class="mute">PHP ' . h(PHP_VERSION) . '</td></tr>'
        . '<tr><td>' . $mark(extension_loaded('curl')) . '</td><td>' . h(t('PHP extension curl')) . '</td><td></td></tr>'
@@ -366,6 +512,7 @@ function fintsOverview(PDO $pdo): void {
                . ' <form method="post" class="inline" action="?p=bank&amp;a=fints_reset&amp;id=' . $i . '">' . csrf() . '<button class="link">' . h(t('change')) . '</button></form>';
         echo '<div class="card"><h3 style="margin:0">' . h($c['name']) . '</h3><p class="mute wrap" style="margin:.1rem 0 .5rem;font-size:.85rem">' . h($c['url']) . '</p>'
            . '<div style="margin:0 0 .75rem">' . h(t('Bank code')) . ' <b>' . h($c['bank_code']) . '</b> · ' . h(t('User ID')) . ' <b>' . h($c['user_id']) . '</b> · ' . h(t('TAN method')) . ': ' . $tan . '</div>'
+           . fintsAccountsForm($c)
            . '<form method="post" class="inline" action="?p=bank&amp;a=fints_run&amp;id=' . $i . '">' . csrf()
            . '<input class="inp" type="password" name="pin" required autocomplete="current-password" placeholder="' . h(t('Bank PIN')) . '" style="width:9rem"> '
            . '<button class="primary">' . h(t('Test')) . '</button></form>'
@@ -374,6 +521,59 @@ function fintsOverview(PDO $pdo): void {
            . '<form method="post" class="inline" style="margin-left:.75rem" action="?p=bank&amp;a=fints_delete&amp;id=' . $i . '" onsubmit="return confirm(' . jsq(t('Delete this connection?')) . ')">' . csrf() . '<button class="link danger">' . h(t('Delete')) . '</button></form></div></div>';
     }
     echo '<p class="note">' . h(t('“Check address” only tests whether this computer can reach the bank server and trusts its certificate. No PIN is needed for that.')) . '</p>';
+}
+
+/** Which accounts of this connection are imported, with the label that becomes the "Source" of their payments. */
+function fintsAccountsForm(array $c): string {
+    $acc = fintsStored($c);
+    if (!$acc) return '<p class="note" style="margin:0 0 .75rem">' . h(t('After a test or a fetch, the accounts of this bank are listed here. Tick the ones whose bookings should be imported.')) . '</p>';
+    $o = '<form method="post" action="?p=bank&amp;a=fints_accounts&amp;id=' . (int)$c['id'] . '" style="margin:0 0 .9rem">' . csrf()
+       . '<div style="font-weight:600;margin:0 0 .25rem">' . h(t('Accounts to import')) . '</div>';
+    foreach ($acc as $a) {
+        $o .= '<div style="display:flex;flex-wrap:wrap;gap:.35rem 1rem;align-items:center;margin:.35rem 0">'
+            . '<label style="flex:1 1 15rem;min-width:0;word-break:break-word"><input type="checkbox" name="on[]" value="' . h($a['key']) . '"' . (!empty($a['on']) ? ' checked' : '') . '> '
+            . h(trim(chunk_split((string)$a['key'], 4, ' '))) . ($a['name'] !== '' ? ' <span class="mute">· ' . h($a['name']) . '</span>' : '') . '</label>'
+            . '<input class="inp" name="label[' . h($a['key']) . ']" value="' . h($a['label']) . '" maxlength="60" aria-label="' . h(t('Source label')) . '" style="flex:1 1 11rem;min-width:0"></div>';
+    }
+    return $o . '<button>' . h(t('Save accounts')) . '</button> <span class="mute" style="font-size:.9rem">' . h(t('The label becomes the “Source” of the payments.')) . '</span></form>';
+}
+
+/**
+ * The "Fetch from your bank" card of the bank import page. Returns false (and shows nothing) when there is no bank connection yet.
+ * Each connection has its own button; the PIN is typed here and not stored.
+ */
+function fintsFetchCard(PDO $pdo): bool {
+    $conns = fintsConns($pdo);
+    if (!$conns) return false;
+    echo '<div class="card"><h3>' . h(t('Fetch from your bank')) . '</h3>';
+    if (($why = fintsReady()) !== '') { echo '<p class="flag" style="margin:0">' . h($why) . '</p></div>'; return true; }
+    if (fintsProduct($pdo) === '') { echo '<p class="flag" style="margin:0">' . h(t('Enter the FinTS product registration number first.')) . ' <a href="?p=bank&amp;a=fints">' . h(t('Bank connection (FinTS)')) . '</a></p></div>'; return true; }
+    $first = true;
+    foreach ($conns as $c) {
+        $i = (int)$c['id']; $acc = fintsStored($c); $on = array_values(array_filter($acc, fn($a) => !empty($a['on'])));
+        $last = $on ? max(array_map(fn($a) => (string)($a['last'] ?? ''), $on)) : '';
+        echo '<div style="padding:.7rem 0 .2rem;' . ($first ? '' : 'border-top:1px solid var(--line);margin-top:.5rem') . '"><b>' . h($c['name']) . '</b>';
+        $first = false;
+        if ($c['tan_mode'] === null) {
+            echo '<p class="mute" style="margin:.25rem 0 .5rem;font-size:.9rem">' . h(t('Run the test for this connection first. It also chooses the TAN method.')) . ' <a href="?p=bank&amp;a=fints">' . h(t('Bank connection (FinTS)')) . '</a></p></div>';
+            continue;
+        }
+        if ($acc && !$on) {
+            echo '<p class="mute" style="margin:.25rem 0 .5rem;font-size:.9rem">' . h(t('No account chosen yet. Tick the accounts to import on the connection page.')) . ' <a href="?p=bank&amp;a=fints">' . h(t('Bank connection (FinTS)')) . '</a></p></div>';
+            continue;
+        }
+        echo '<div class="mute" style="margin:.1rem 0 .5rem;font-size:.9rem">'
+           . ($on ? h(implode(' · ', array_map(fn($a) => $a['label'], $on))) . ' — ' . h($last !== '' ? t('last fetch: %s', dmy($last)) : t('not fetched yet')) : h(t('The accounts of this bank are looked up first, then you choose which ones to import.'))) . '</div>'
+           . '<form method="post" action="?p=bank&amp;a=fints_fetch&amp;id=' . $i . '">' . csrf()
+           . '<input class="inp" type="password" name="pin" required autocomplete="current-password" placeholder="' . h(t('Bank PIN')) . '" style="width:9rem"> '
+           . '<button class="primary">' . h($on ? t('Fetch new bookings') : t('Look up accounts')) . '</button>'
+           . ($on ? '<details style="margin:.5rem 0 0"><summary style="font-weight:400">' . h(t('Options')) . '</summary>'
+               . '<label style="display:block;margin:.4rem 0 .2rem"><span class="mute" style="font-size:.9rem">' . h(t('Start date (optional)')) . '</span><br><input class="inp" type="date" name="from" max="' . date('Y-m-d') . '"></label>'
+               . '<span class="mute" style="font-size:.9rem">' . h(t('Left empty, it fetches everything since the last fetch (with %d days of overlap), the first time the last %d days. Bookings that are already known are skipped.', FINTS_OVERLAP, FINTS_FIRST_DAYS)) . '</span></details>' : '')
+           . '</form></div>';
+    }
+    echo '<p class="note" style="margin:.5rem 0 0">' . h(t('Your bank PIN is not stored. The bookings are only fetched for checking: nothing is booked until you click “Book” in the next step.')) . '</p></div>';
+    return true;
 }
 
 function fintsForm(PDO $pdo, int $id): void {
@@ -409,8 +609,9 @@ function fintsResult(PDO $pdo): void {
     $v = $_SESSION['fints_view'] ?? null;
     if (!$v) { echo '<p class="empty">' . h(t('Nothing to show.')) . ' <a href="?p=bank&amp;a=fints">' . h(t('Back to the connections')) . '</a></p>'; return; }
     $i = (int)($v['conn'] ?? 0); $k = $v['kind']; $act = '?p=bank&amp;a=fints_run&amp;id=' . $i;
+    $fm = ($v['mode'] ?? 'test') === 'fetch';
     $cancel = '<form method="post" class="inline" action="?p=bank&amp;a=fints_cancel">' . csrf() . '<button>' . h(t('Cancel')) . '</button></form>';
-    echo '<div class="bar"><h1>' . h(t('Test: %s', (string)($v['name'] ?? ''))) . '</h1><a class="btn" href="?p=bank&amp;a=fints">' . h(t('Back to the connections')) . '</a></div>';
+    echo '<div class="bar"><h1>' . h($fm ? t('Fetch: %s', (string)($v['name'] ?? '')) : t('Test: %s', (string)($v['name'] ?? ''))) . '</h1><a class="btn" href="' . ($fm ? '?p=bank' : '?p=bank&amp;a=fints') . '">' . h($fm ? t('Back to Bank import') : t('Back to the connections')) . '</a></div>';
     if ($k === 'error') {
         echo '<div class="errs"><b>' . h($v['head']) . '</b>'
            . ($v['hint'] !== '' ? '<p style="margin:.5rem 0 0">' . nl2br(h($v['hint'])) . '</p>' : '')
@@ -459,7 +660,7 @@ function fintsResult(PDO $pdo): void {
             }
             echo '</div>';
         }
-        echo '<p class="note">' . h(t('This was only a test: nothing was imported. If the bookings above look right, the next step is to feed them into the bank import.')) . '</p>';
+        echo '<p class="note">' . h(t('This was only a test: nothing was imported. If the bookings above look right, choose the accounts to import above and fetch them on the Bank import page.')) . '</p>';
     }
     echo fintsLogBox($v['log'] ?? []);
 }

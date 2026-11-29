@@ -9,7 +9,7 @@ A small rental manager for one landlord: tenants, rental objects (garages, apart
 - **Payments** and **overview ledgers** that show who is behind and who is settled.
 - **Year table** (Payments → Year): the payments of one calendar year with objects as rows and months as columns, filterable by free text and source. Payments made in the last days of a month count for the next month (configurable under Settings); a payment that belongs to a tenant but to no contract is divided among the tenant’s objects. Months whose rent is not (fully) paid yet are shown in yellow; a later payment that makes up for them turns them back to normal.
 - **Bank import** from the CSV of your online banking: column profiles, matching by regular expressions, review of everything unclear before booking, undo, and automatic ignore rules.
-- **Bank connection (FinTS), work in progress** (Bank import → Bank connection): set up a connection per bank and test it. The test logs in, asks for the TAN where needed (including photoTAN pictures), lists the accounts and shows the last 30 days of bookings. It does not import anything yet. The bank PIN is never stored.
+- **Fetch from your bank (FinTS)**: set up a connection per bank (Bank import → Bank connection) and test it once; the test also chooses the TAN method. Then tick the accounts to import (each gets a label that becomes the “Source” of its payments) and click **Fetch new bookings** on the Bank import page. The PIN is typed each time and never stored; the TAN is asked for where the bank wants one (including photoTAN pictures). The bookings go through the same check as a CSV file, and nothing is booked until you click “Book”. A fetch starts one week before the last one (the first time 30 days back; an optional start date overrides this). Bookings that were fetched or imported before are skipped, and a booking that looks like a payment already booked, for example from a CSV, is held back for your decision.
 - **Excel / CSV import** for tenants, objects, contracts and payments (English and German column headers).
 - Searchable drop-downs; a contract chosen in a form sets its tenant, and a tenant limits the contracts offered.
 - Works on phones, in light and dark mode.
@@ -39,7 +39,7 @@ The language is set under **Settings**.
 | --- | --- |
 | `index.php` | The application |
 | `bank.php` | Bank import (included by `index.php`) |
-| `fints.php` | Bank connection through FinTS: connections and test page (included by `index.php`) |
+| `fints.php` | Bank connection through FinTS: connections, test and fetch of new bookings (included by `index.php`) |
 | `lib/` | Bundled libraries for it, no Composer needed: [phpFinTS](https://github.com/nemiah/phpFinTS) and [psr/log](https://github.com/php-fig/log), both MIT, see `lib/README.md` |
 | `lang_de.php` | German texts; without it the app stays in English |
 | `config.sample.php` | Template for `config.php` (user name, password hash, database path, currency) |

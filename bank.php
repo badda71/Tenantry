@@ -315,6 +315,15 @@ function bankRowsFromTable(array $table, array $roles): array {
 /** Stores the new entries of a file as an open import. Entries seen before (booked, ignored or still pending) are skipped. */
 function bankCreateImport(PDO $pdo, array $table, array $profile, string $filename, string $source): array {
     [$entries, $bad] = bankRowsFromTable($table, json_decode($profile['roles'], true) ?: []);
+    return bankStage($pdo, $entries, $bad, $filename, $source);
+}
+
+/**
+ * Stores entries [date, amount, cols, descr, fp, optional note] as an open import, without the ones seen before.
+ * Used for CSV files and for bookings fetched from the bank. A note keeps an entry in the review list and is shown as the reason.
+ * Returns ['id' => import id or 0, 'read', 'new', 'known', 'bad'].
+ */
+function bankStage(PDO $pdo, array $entries, array $bad, string $filename, string $source): array {
     $known = array_flip(array_merge($pdo->query("SELECT fp FROM bank_seen")->fetchAll(PDO::FETCH_COLUMN), $pdo->query("SELECT fp FROM bank_rows")->fetchAll(PDO::FETCH_COLUMN)));
     $new = array_values(array_filter($entries, fn($e) => !isset($known[$e['fp']])));
     $res = ['id' => 0, 'read' => count($entries), 'new' => count($new), 'known' => count($entries) - count($new), 'bad' => $bad];
@@ -323,8 +332,8 @@ function bankCreateImport(PDO $pdo, array $table, array $profile, string $filena
     try {
         $pdo->prepare("INSERT INTO bank_imports(created, filename, source) VALUES (?,?,?)")->execute([date('Y-m-d H:i:s'), $filename, $source]);
         $id = (int)$pdo->lastInsertId();
-        $st = $pdo->prepare("INSERT INTO bank_rows(import_id, pay_date, amount, cols, descr, fp) VALUES (?,?,?,?,?,?)");
-        foreach ($new as $e) $st->execute([$id, $e['date'], $e['amount'], json_encode($e['cols'], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE), $e['descr'], $e['fp']]);
+        $st = $pdo->prepare("INSERT INTO bank_rows(import_id, pay_date, amount, cols, descr, fp, note) VALUES (?,?,?,?,?,?,?)");
+        foreach ($new as $e) $st->execute([$id, $e['date'], $e['amount'], json_encode($e['cols'], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE), $e['descr'], $e['fp'], ($e['note'] ?? '') !== '' ? $e['note'] : null]);
         $pdo->commit();
     } catch (Throwable $e) { $pdo->rollBack(); throw $e; }
     $res['id'] = $id;
@@ -431,6 +440,7 @@ function bankClassify(array $r, array $ctx): array {
     if ($dec === 'review') { $res['why'] = t('Sent back to review by you.'); return $res; }
 
     foreach ($ctx['rules'] as $rule) if (ruleMatches($rule, $amount, $mt)) return ['kind' => 'ignored', 'why' => t('rule “%s”', $rule['name'])] + $res;
+    if (($r['note'] ?? '') !== '') { $res['why'] = (string)$r['note']; return $res; }   // e.g. looks like a payment that is already booked: needs a decision
 
     if (count($tHit) === 0) { $res['why'] = t('No tenant or contract pattern matched.'); return $res; }
     if (count($tHit) > 1) {
@@ -720,7 +730,9 @@ function bankProfileSummary(array $p): string {
 function bankList(PDO $pdo): void {
     bankCleanup();
     $sources = $pdo->query("SELECT source FROM bank_imports WHERE source<>'' UNION SELECT name FROM bank_profiles ORDER BY 1")->fetchAll(PDO::FETCH_COLUMN);
-    echo '<div class="bar"><h1>' . t('Bank import') . '</h1>' . (function_exists('fintsPage') ? '<a class="btn" href="?p=bank&a=fints">' . t('Bank connection (FinTS)') . '</a>' : '') . '</div>'
+    echo '<div class="bar"><h1>' . t('Bank import') . '</h1>' . (function_exists('fintsPage') ? '<a class="btn" href="?p=bank&a=fints">' . t('Bank connection (FinTS)') . '</a>' : '') . '</div>';
+    $fetch = function_exists('fintsFetchCard') && fintsFetchCard($pdo);   // the card with the "Fetch" buttons (fints.php); false when there is no bank connection yet
+    echo ($fetch ? '<h2>' . t('Or upload a CSV file') . '</h2>' : '')
        . '<form method="post" class="form" enctype="multipart/form-data" action="?p=bank&a=upload">' . csrf()
        . '<label class="wide"><span>' . t('CSV file from your online banking') . '</span><input type="file" name="file" accept=".csv,.txt" required></label>'
        . '<label class="wide"><span>' . t('Account label (optional). It is stored as the “Source” of the payments; default is the name of the bank profile.') . '</span>'

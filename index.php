@@ -605,6 +605,9 @@ $pdo->exec('CREATE INDEX IF NOT EXISTS contracts_object ON contracts(object_id)'
 $pdo->exec('CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)');
 // Bank connections through FinTS (no PIN is ever stored here).
 $pdo->exec('CREATE TABLE IF NOT EXISTS fints_conn(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, bank_code TEXT NOT NULL, url TEXT NOT NULL, user_id TEXT NOT NULL, tan_mode INTEGER, tan_medium TEXT, tan_name TEXT)');
+// Fetching from the bank (additive, nullable columns): which accounts of a connection are imported, and a note on bank entries that need a look before booking.
+foreach ([['fints_conn', 'accounts'], ['bank_rows', 'note']] as [$tb, $col])
+    if (!in_array($col, array_column($pdo->query("PRAGMA table_info($tb)")->fetchAll(), 'name'), true)) $pdo->exec("ALTER TABLE $tb ADD COLUMN $col TEXT");
 $dbLang = (string)$pdo->query("SELECT v FROM settings WHERE k='language'")->fetchColumn();
 if ($dbLang === 'de' || $dbLang === 'en') { setLang($dbLang); if (($_COOKIE['lang'] ?? '') !== $dbLang) setLangCookie($dbLang); }   // the saved language wins; the cookie only serves the login page
 require __DIR__ . '/bank.php';
