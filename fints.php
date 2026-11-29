@@ -3,6 +3,8 @@
 // Needs PHP 8.0+ with curl and mbstring. The FinTS library (nemiah/phpFinTS) is bundled in lib/, so no Composer is needed.
 // The test only logs in, lists the accounts and shows the last 30 days of bookings. The fetch stores the new bookings of the chosen
 // accounts as an open import of the bank import (bank.php), where they are checked before anything is booked.
+// The address of a bank's FinTS server is looked up in a bank list (table fints_banks) that the operator loads from the official FinTS bank list
+// of Die Deutsche Kreditwirtschaft, which is only handed out to registered products and therefore not bundled. Without the list, an address is typed in.
 // The bank PIN is never stored. It is typed for every test or fetch (and again with the TAN, because the library does not keep it).
 
 const FINTS_PRESETS = [
@@ -16,6 +18,8 @@ const FINTS_WAIT = 900;       // seconds a pending TAN stays valid in the sessio
 const FINTS_FIRST_DAYS = 30;  // first fetch of an account: this many days back
 const FINTS_OVERLAP = 7;      // later fetches start this many days before the previous one (bookings that are already known are skipped)
 const FINTS_MAXKNOWN = 30;    // accounts remembered per connection
+const FINTS_BANKFILE = 6291456;    // largest bank list file accepted (bytes)
+const FINTS_FIND = 12;        // bank suggestions shown while typing
 
 /* ====================================================================== helpers */
 
@@ -38,6 +42,140 @@ function fintsProduct(PDO $pdo): string {
     return trim((string)$st->fetchColumn());
 }
 function fintsNoProduct(): string { return t('The FinTS product registration number is missing. Add it to config.php as “fints_product”.'); }
+/* ====================================================================== bank list (address lookup) */
+
+function fintsBanksInfo(PDO $pdo): array {
+    $n = (int)$pdo->query('SELECT COUNT(*) FROM fints_banks')->fetchColumn();
+    $st = $pdo->prepare("SELECT v FROM settings WHERE k='fints_banks_info'"); $st->execute();
+    $i = json_decode((string)$st->fetchColumn(), true);
+    return ['n' => $n, 'date' => is_array($i) ? (string)($i['date'] ?? '') : '', 'file' => is_array($i) ? (string)($i['file'] ?? '') : ''];
+}
+/** The 8-digit bank code that an input stands for: itself, or digits 5 to 12 of a German IBAN. Empty when it is neither. */
+function fintsBlzOf(string $q): string {
+    $q = strtoupper(preg_replace('/\s+/', '', $q));
+    if (preg_match('/^\d{8}$/', $q)) return $q;
+    if (preg_match('/^DE\d{20}$/', $q)) return substr($q, 4, 8);
+    return '';
+}
+/** Banks of the list that match what was typed: a bank code or IBAN, the beginning of a bank code, or words of the name, place or BIC. */
+function fintsBankFind(PDO $pdo, string $q, int $limit = FINTS_FIND): array {
+    $q = trim($q); $limit = max(1, min(50, $limit));
+    if ($q === '' || mb_strlen($q) > 80) return [];
+    $blz = fintsBlzOf($q); $w = []; $a = [];
+    if ($blz !== '') { $w[] = 'blz = ?'; $a[] = $blz; }
+    elseif (preg_match('/^\d{3,7}$/', $q)) { $w[] = "blz LIKE ? ESCAPE '\\'"; $a[] = $q . '%'; }
+    else {
+        foreach (preg_split('/\s+/u', lc($q)) as $t) {
+            if ($t === '') continue;
+            $w[] = LOWER_FN . "(name || ' ' || COALESCE(city, '') || ' ' || COALESCE(bic, '')) LIKE ? ESCAPE '\\'"; $a[] = '%' . addcslashes($t, '\\%_') . '%';
+        }
+        if (!$w) return [];
+    }
+    $st = $pdo->prepare('SELECT blz, bic, name, city, url FROM fints_banks WHERE ' . implode(' AND ', $w) . ' ORDER BY ' . LOWER_FN . '(name), blz LIMIT ' . $limit);
+    $st->execute($a);
+    return $st->fetchAll();
+}
+/** The FinTS address for a bank code when the list knows exactly one, else ''. */
+function fintsUrlForBlz(PDO $pdo, string $blz): string {
+    $st = $pdo->prepare('SELECT DISTINCT url FROM fints_banks WHERE blz = ?'); $st->execute([$blz]);
+    $u = $st->fetchAll(PDO::FETCH_COLUMN);
+    return count($u) === 1 ? (string)$u[0] : '';
+}
+/** JSON for the suggestions while typing (GET ?p=bank&a=fints_find&q=...). */
+function fintsFind(PDO $pdo): void {
+    session_write_close();
+    $q = (string)($_GET['q'] ?? ''); $rows = fintsBankFind($pdo, $q);
+    header('Content-Type: application/json; charset=utf-8'); header('Cache-Control: no-store');
+    echo json_encode(['q' => $q, 'exact' => fintsBlzOf($q) !== '', 'rows' => array_map(fn($r) => ['blz' => $r['blz'], 'name' => $r['name'], 'city' => (string)$r['city'], 'url' => $r['url']], $rows)],
+                     JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+    exit;
+}
+
+/** Normalised header name: lower case, letters and digits only ("PIN/TAN-Zugang URL" → "pintanzugangurl"). */
+function fintsHead(string $h): string { return preg_replace('/[^a-z0-9]/', '', strtolower(strtr($h, ['ä' => 'a', 'ö' => 'o', 'ü' => 'u', 'Ä' => 'a', 'Ö' => 'o', 'Ü' => 'u', 'ß' => 'ss']))); }
+
+/** Which column holds what. Returns ['blz'=>i, 'name'=>i, 'url'=>i, 'bic'=>i|null, 'city'=>i|null] or null when bank code, name and address columns are not found. */
+function fintsBankColumns(array $head): ?array {
+    $h = array_map('fintsHead', $head); $col = ['blz' => null, 'name' => null, 'url' => null, 'bic' => null, 'city' => null];
+    foreach ($h as $i => $x) {
+        if ($col['blz'] === null && ($x === 'blz' || $x === 'bankcode' || strpos($x, 'bankleitzahl') === 0)) $col['blz'] = $i;
+        elseif ($col['bic'] === null && $x === 'bic') $col['bic'] = $i;
+        elseif ($col['name'] === null && in_array($x, ['institut', 'name', 'kreditinstitut', 'bankname', 'institution', 'institutsname'], true)) $col['name'] = $i;
+        elseif ($col['city'] === null && in_array($x, ['ort', 'location', 'city', 'sitz', 'stadt'], true)) $col['city'] = $i;
+        elseif ($col['url'] === null && strpos($x, 'pintan') !== false && (strpos($x, 'url') !== false || strpos($x, 'adresse') !== false || strpos($x, 'address') !== false || $x === 'pintanzugang')) $col['url'] = $i;
+    }
+    return $col['blz'] !== null && $col['name'] !== null && $col['url'] !== null ? $col : null;
+}
+
+/** Text of a bank list file as UTF-8 (the official lists are often Windows-1252). */
+function fintsUtf8(string $s): string {
+    if (strncmp($s, "\xEF\xBB\xBF", 3) === 0) $s = substr($s, 3);
+    return mb_check_encoding($s, 'UTF-8') ? $s : mb_convert_encoding($s, 'UTF-8', 'Windows-1252');
+}
+
+/**
+ * Banks out of the text of a bank list: a CSV (any of ; , or tab, with a header row) or a JSON list of objects.
+ * Only banks with a PIN/TAN address count, as that is what FinTS over the internet uses.
+ * @return array{0: list<array{blz:string,bic:string,name:string,city:string,url:string}>, 1: string} the banks, and an error text ('' when fine)
+ */
+function fintsParseBanks(string $text): array {
+    $text = fintsUtf8($text); $rows = [];
+    if (preg_match('/^\s*[\[{]/', $text)) {                                  // JSON, e.g. the list of the npm package "fints-institute-db"
+        $j = json_decode($text, true);
+        if (!is_array($j)) return [[], t('The file could not be read.')];
+        foreach ($j as $o) {
+            if (!is_array($o)) continue;
+            $k = []; foreach ($o as $key => $v) if (is_scalar($v)) $k[fintsHead((string)$key)] = (string)$v;
+            $rows[] = ['blz' => $k['blz'] ?? ($k['bankleitzahl'] ?? ''), 'bic' => $k['bic'] ?? '', 'name' => $k['name'] ?? ($k['institut'] ?? ''), 'city' => $k['location'] ?? ($k['ort'] ?? ($k['city'] ?? '')),
+                       'url' => $k['pintanurl'] ?? ($k['pintanzugangurl'] ?? ($k['pintanaddress'] ?? ''))];
+        }
+    } else {
+        $head = implode("\n", array_slice(explode("\n", $text, 6), 0, 5));       // the delimiter that occurs most in the first lines
+        $best = ';'; $n = -1;
+        foreach ([';', ',', "\t"] as $d) { $c = substr_count($head, $d); if ($c > $n) { $n = $c; $best = $d; } }
+        $f = fopen('php://temp', 'r+'); fwrite($f, $text); rewind($f);
+        $all = [];
+        while (($r = fgetcsv($f, 0, $best, '"', '\\')) !== false) if ($r !== [null]) $all[] = $r;
+        fclose($f);
+        $col = null; $from = 0;
+        foreach (array_slice($all, 0, 12, true) as $k => $r) if (($col = fintsBankColumns($r)) !== null) { $from = $k + 1; break; }     // the first line that names the columns is the header
+        if ($col === null) {                  // no usable header: the official list has the bank code in column 2, BIC 3, name 4 and the PIN/TAN address in column 25
+            $d = array_filter($all, fn($r) => count($r) >= 25 && preg_match('/^\s*\d{8}\s*$/', (string)$r[1]));
+            if (count($d) >= 10 && count(array_filter($d, fn($r) => preg_match('~^\s*https?://~i', (string)$r[24]))) >= 10) { $col = ['blz' => 1, 'bic' => 2, 'name' => 3, 'city' => null, 'url' => 24]; $from = 0; }
+        }
+        if ($col === null) return [[], t('The columns for bank code, name and address were not found in this file.')];
+        foreach (array_slice($all, $from) as $r) {
+            $g = fn($i) => $i === null ? '' : (string)($r[$i] ?? '');
+            $rows[] = ['blz' => $g($col['blz']), 'bic' => $g($col['bic']), 'name' => $g($col['name']), 'city' => $g($col['city']), 'url' => $g($col['url'])];
+        }
+    }
+    $out = []; $seen = [];
+    foreach ($rows as $r) {
+        $blz = preg_replace('/\s+/', '', trim($r['blz'])); $url = trim($r['url']); $name = trim(preg_replace('/\s+/u', ' ', $r['name']));
+        if (!preg_match('/^\d{8}$/', $blz) || $name === '' || $url === '' || preg_match('/\s/', $url)) continue;
+        if (!preg_match('~^https?://~i', $url)) { if (!preg_match('~^[a-z0-9.-]+\.[a-z]{2,}(:\d+)?(/\S*)?$~i', $url)) continue; $url = 'https://' . $url; }
+        if (!preg_match('~^https://~i', $url)) continue;                      // the bank server must be reached over https
+        $k = $blz . ' ' . strtolower($url); if (isset($seen[$k])) continue; $seen[$k] = 1;
+        $out[] = ['blz' => $blz, 'bic' => strtoupper(preg_replace('/\s+/', '', $r['bic'])), 'name' => mb_substr($name, 0, 120), 'city' => mb_substr(trim($r['city']), 0, 80), 'url' => mb_substr($url, 0, 300)];
+    }
+    if (!$out) return [[], t('No bank with a FinTS (PIN/TAN) address was found in this file.')];
+    return [$out, ''];
+}
+/** Replaces the bank list by the banks of the file. Returns the error text, or '' when done. */
+function fintsBanksLoad(PDO $pdo, string $text, string $filename): string {
+    [$banks, $err] = fintsParseBanks($text);
+    if ($err !== '') return $err;
+    $pdo->beginTransaction();
+    try {
+        $pdo->exec('DELETE FROM fints_banks');
+        $st = $pdo->prepare('INSERT INTO fints_banks(blz, bic, name, city, url) VALUES (?,?,?,?,?)');
+        foreach ($banks as $b) $st->execute([$b['blz'], $b['bic'], $b['name'], $b['city'], $b['url']]);
+        $pdo->prepare("INSERT OR REPLACE INTO settings(k, v) VALUES ('fints_banks_info', ?)")->execute([json_encode(['date' => date('Y-m-d'), 'file' => mb_substr($filename, 0, 100)], JSON_UNESCAPED_UNICODE)]);
+        $pdo->commit();
+    } catch (Throwable $e) { $pdo->rollBack(); return t('The bank list could not be saved.'); }
+    return '';
+}
+
 function fintsConn(PDO $pdo, int $id): ?array {
     $st = $pdo->prepare('SELECT * FROM fints_conn WHERE id=?'); $st->execute([$id]);
     return $st->fetch() ?: null;
@@ -353,17 +491,30 @@ function fintsPost(PDO $pdo, string $a): void {
     $back = '&a=fints';
     switch ($a) {
     case 'fints_save':
-        $v = ['name' => trim((string)($_POST['name'] ?? '')), 'bank_code' => preg_replace('/\s+/', '', (string)($_POST['bank_code'] ?? '')),
+        $code = (string)($_POST['bank_code'] ?? ''); $blz = fintsBlzOf($code);     // an IBAN is accepted instead of the bank code
+        $v = ['name' => trim((string)($_POST['name'] ?? '')), 'bank_code' => $blz !== '' ? $blz : preg_replace('/\s+/', '', $code),
               'url' => trim((string)($_POST['url'] ?? '')), 'user_id' => trim((string)($_POST['user_id'] ?? ''))];
         $why = '';
         if ($v['name'] === '') $why = t('Enter a name for this connection.');
         elseif (!preg_match('/^\d{8}$/', $v['bank_code'])) $why = t('The bank code has 8 digits.');
-        elseif (!preg_match('~^https://\S+$~i', $v['url'])) $why = t('The FinTS address must start with https://');
-        elseif ($v['user_id'] === '') $why = t('Enter the user ID of your online banking.');
+        if ($why === '' && $v['url'] === '') {                                      // the address was left empty: look it up by the bank code
+            $v['url'] = fintsUrlForBlz($pdo, $v['bank_code']);
+            if ($v['url'] === '') $why = fintsBanksInfo($pdo)['n'] > 0 ? t('The bank list has no FinTS address for bank code %s. Enter the address yourself.', $v['bank_code']) : t('Enter the FinTS address of your bank.');
+        }
+        if ($why === '' && !preg_match('~^https://\S+$~i', $v['url'])) $why = t('The FinTS address must start with https://');
+        if ($why === '' && $v['user_id'] === '') $why = t('Enter the user ID of your online banking.');
         if ($why) go('bank', $why, '&a=fints_edit&id=' . $id, true);
         if ($id && fintsConn($pdo, $id)) $pdo->prepare('UPDATE fints_conn SET name=?, bank_code=?, url=?, user_id=? WHERE id=?')->execute([...array_values($v), $id]);
         else $pdo->prepare('INSERT INTO fints_conn(name, bank_code, url, user_id) VALUES (?,?,?,?)')->execute(array_values($v));
         go('bank', t('Connection saved.'), $back);
+    case 'fints_banks':       // load the bank list from a file
+        $f = $_FILES['file'] ?? null;
+        if (!$f || (int)$f['error'] === UPLOAD_ERR_NO_FILE) go('bank', t('Choose the bank list file first.'), $back, true);
+        if (in_array((int)$f['error'], [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true) || (int)$f['size'] > FINTS_BANKFILE) go('bank', t('The file is too large for a bank list.'), $back, true);
+        if ((int)$f['error'] !== UPLOAD_ERR_OK || !is_uploaded_file($f['tmp_name'])) go('bank', t('The file could not be uploaded.'), $back, true);
+        $err = fintsBanksLoad($pdo, (string)file_get_contents($f['tmp_name']), basename((string)$f['name']));
+        if ($err !== '') go('bank', $err, $back, true);
+        go('bank', t('Bank list loaded: %d banks.', fintsBanksInfo($pdo)['n']), $back);
     case 'fints_delete':
         $pdo->prepare('DELETE FROM fints_conn WHERE id=?')->execute([$id]);
         go('bank', t('Connection deleted.'), $back);
@@ -495,6 +646,8 @@ function fintsOverview(PDO $pdo): void {
        . '<p class="note">' . h(t('Set up the connection to your bank here and test it. The test only logs in, lists the accounts and shows the last %d days of bookings; nothing is imported. The bookings are fetched on the Bank import page. Your bank PIN is never stored: you type it for every test or fetch.', FINTS_DAYS)) . '</p>';
     if ($why !== '') echo '<div class="errs">' . h($why) . '</div>';
 
+    $bi = fintsBanksInfo($pdo);
+    if ($bi['n'] === 0) echo fintsBankListCard($bi);     // without the list the address must be typed in: say so first
     $conns = fintsConns($pdo);
     echo '<div class="bar"><h2 style="margin:0">' . h(t('Connections')) . '</h2><a class="btn primary" href="?p=bank&amp;a=fints_edit">' . h(t('Add connection')) . '</a></div>';
     if (!$conns) { echo '<p class="empty">' . h(t('No connection yet. Add one for each bank.')) . '</p>'; return; }
@@ -514,6 +667,19 @@ function fintsOverview(PDO $pdo): void {
            . '<form method="post" class="inline" style="margin-left:.75rem" action="?p=bank&amp;a=fints_delete&amp;id=' . $i . '" onsubmit="return confirm(' . jsq(t('Delete this connection?')) . ')">' . csrf() . '<button class="link danger">' . h(t('Delete')) . '</button></form></div></div>';
     }
     echo '<p class="note">' . h(t('“Check address” only tests whether this computer can reach the bank server and trusts its certificate. No PIN is needed for that.')) . '</p>';
+    if ($bi['n'] > 0) echo fintsBankListCard($bi);
+}
+
+/** The card for the bank list: what it is for, how many banks it holds, and the upload. */
+function fintsBankListCard(array $bi): string {
+    $o = '<div class="card"><h3>' . h(t('Bank list')) . '</h3>';
+    $o .= $bi['n'] > 0
+        ? '<p style="margin:0 0 .5rem">' . h(t('%1$d banks with a FinTS address, loaded on %2$s.', $bi['n'], $bi['date'] !== '' ? dmy($bi['date']) : '–')) . ($bi['file'] !== '' ? ' <span class="mute">(' . h($bi['file']) . ')</span>' : '') . '</p>'
+        : '<p style="margin:0 0 .5rem">' . h(t('No bank list loaded yet. Without it you have to enter the FinTS address of your bank yourself.')) . '</p>';
+    return $o . '<p class="note" style="margin:0 0 .75rem">' . h(t('With a bank list, Tenantry finds the FinTS address of your bank from its name, bank code or your IBAN. The official FinTS bank list of Die Deutsche Kreditwirtschaft is only handed out to registered FinTS products (like yours), so it is not part of Tenantry: download it once and load it here. A CSV or JSON file with bank code, name and PIN/TAN address is read.')) . '</p>'
+        . '<form method="post" class="inline" enctype="multipart/form-data" action="?p=bank&amp;a=fints_banks">' . csrf()
+        . '<input type="file" name="file" accept=".csv,.txt,.json" required aria-label="' . h(t('Bank list file')) . '"> '
+        . '<button class="' . ($bi['n'] > 0 ? '' : 'primary') . '">' . h($bi['n'] > 0 ? t('Replace bank list') : t('Load bank list')) . '</button></form></div>';
 }
 
 /** Which accounts of this connection are imported, with the label that becomes the "Source" of their payments. */
@@ -573,20 +739,87 @@ function fintsForm(PDO $pdo, int $id): void {
     $c = $id ? fintsConn($pdo, $id) : null;
     if ($id && !$c) { echo '<p class="empty">' . h(t('Record not found.')) . ' <a href="?p=bank&amp;a=fints">' . h(t('Back')) . '</a></p>'; return; }
     $c ??= ['name' => '', 'bank_code' => '', 'url' => '', 'user_id' => ''];
+    $list = fintsBanksInfo($pdo)['n'] > 0;
     echo '<div class="bar"><h1>' . h($id ? t('Edit connection') : t('Add connection')) . '</h1></div>'
-       . '<form method="post" class="form" action="?p=bank&amp;a=fints_save&amp;id=' . $id . '">' . csrf()
-       . '<label class="wide"><span>' . h(t('Bank (fills in the fields below)')) . '</span><select id="fpre"><option value="">' . h(t('Other bank')) . '</option>';
-    foreach (FINTS_PRESETS as $k => $p) echo '<option value="' . h($k) . '">' . h($p[0]) . '</option>';
-    echo '</select></label>'
-       . '<label class="wide"><span>' . h(t('Name of this connection (later used as the “Source” of the payments)')) . '</span><input name="name" id="fname" value="' . h($c['name']) . '" required maxlength="60"></label>'
+       . '<style>.fres{border:1px solid var(--line);border-radius:4px;background:var(--panel);max-height:19rem;overflow:auto;margin-top:-.5rem}'
+       . '.fres button{display:block;width:100%;text-align:left;border:0;border-bottom:1px solid var(--line);background:none;color:var(--ink);font:inherit;padding:.55rem .7rem;cursor:pointer}'
+       . '.fres button:last-child{border-bottom:0}.fres button:hover,.fres button:focus,.fres button.on{background:var(--bg)}.fres small{display:block;color:var(--mute);word-break:break-all}</style>'
+       . '<form method="post" class="form" action="?p=bank&amp;a=fints_save&amp;id=' . $id . '">' . csrf();
+    if ($list) {
+        echo '<label class="wide"><span>' . h(t('Find your bank')) . '</span><input id="fsearch" type="search" autocomplete="off" placeholder="' . h(t('Bank name, bank code or IBAN')) . '" aria-controls="fres" aria-describedby="fstat"></label>'
+           . '<div class="wide"><div id="fres" class="fres" role="listbox" hidden></div><p id="fstat" class="note" style="margin:.25rem 0 0" role="status" aria-live="polite">' . h(t('Tip: your IBAN gives the right bank code and the address in one step.')) . '</p></div>';
+    } else {
+        echo '<label class="wide"><span>' . h(t('Bank (fills in the fields below)')) . '</span><select id="fpre"><option value="">' . h(t('Other bank')) . '</option>';
+        foreach (FINTS_PRESETS as $k => $p) echo '<option value="' . h($k) . '">' . h($p[0]) . '</option>';
+        echo '</select></label><p class="note wide" style="margin:0">' . h(t('No bank list is loaded, so the address has to be entered by hand.')) . ' <a href="?p=bank&amp;a=fints">' . h(t('Load a bank list')) . '</a></p>';
+    }
+    echo '<label class="wide"><span>' . h(t('Name of this connection (later used as the “Source” of the payments)')) . '</span><input name="name" id="fname" value="' . h($c['name']) . '" required maxlength="60"></label>'
        . '<label><span>' . h(t('Bank code (BLZ)')) . '</span><input name="bank_code" id="fblz" value="' . h($c['bank_code']) . '" required inputmode="numeric" maxlength="8" pattern="\d{8}"></label>'
        . '<label><span>' . h(t('User ID')) . '</span><input name="user_id" value="' . h($c['user_id']) . '" required autocomplete="off"></label>'
-       . '<label class="wide"><span>' . h(t('FinTS address (URL)')) . '</span><input name="url" id="furl" value="' . h($c['url']) . '" required type="url" placeholder="https://"></label>'
-       . '<p class="note wide" style="margin:0">' . h(t('User ID: the login name of your online banking (HypoVereinsbank: the direct banking number; Commerzbank: the participant number). Bank code: for HypoVereinsbank 70020270; for Commerzbank the bank code inside your IBAN (digits 5 to 12). For other banks see the list of FinTS addresses at hbci-zka.de.')) . ' ' . h(t('Many banks only allow FinTS after you have requested it in your online banking, and need a day or two to activate it. Commerzbank: request HBCI/FinTS for your authentication method (photoTAN) before the first test.')) . '</p>'
-       . '<div class="btns"><button class="primary">' . h(t('Save')) . '</button><a class="btn" href="?p=bank&amp;a=fints">' . h(t('Cancel')) . '</a></div></form>'
-       . '<script>(function(){var P=' . json_encode(FINTS_PRESETS, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP) . ',s=document.getElementById("fpre");'
-       . 's.addEventListener("change",function(){var p=P[s.value];if(!p)return;var n=document.getElementById("fname");if(!n.value)n.value=p[0];'
-       . 'if(p[1])document.getElementById("fblz").value=p[1];document.getElementById("furl").value=p[2];});})();</script>';
+       . '<label class="wide"><span>' . h(t('FinTS address (URL)')) . '</span><input name="url" id="furl" value="' . h($c['url']) . '"' . ($list ? '' : ' required') . ' type="url" placeholder="' . h($list ? t('filled in from the bank list') : 'https://') . '"></label>'
+       . '<p class="note wide" style="margin:0">' . h(t('User ID: the login name of your online banking. Depending on the bank it is called login name, VR-NetKey, participant number, direct banking number or similar. Bank code: the digits 5 to 12 of your IBAN.')) . ' ' . h(t('Many banks only allow FinTS after you have requested it in your online banking, and need a day or two to activate it.')) . '</p>'
+       . '<div class="btns"><button class="primary">' . h(t('Save')) . '</button><a class="btn" href="?p=bank&amp;a=fints">' . h(t('Cancel')) . '</a></div></form>';
+    if (!$list) {
+        echo '<script>(function(){var P=' . json_encode(FINTS_PRESETS, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP) . ',s=document.getElementById("fpre");'
+           . 's.addEventListener("change",function(){var p=P[s.value];if(!p)return;var n=document.getElementById("fname");if(!n.value)n.value=p[0];'
+           . 'if(p[1])document.getElementById("fblz").value=p[1];document.getElementById("furl").value=p[2];});})();</script>';
+        return;
+    }
+    $tx = json_encode(['none' => t('No bank found. Check the spelling, or enter the bank code and the address yourself.'), 'found' => t('Found: %1$s (bank code %2$s). The address was filled in.'),
+                       'pick' => t('Choose your bank from the list. Your IBAN gives the exact bank code.'), 'noaddr' => t('The bank list has no FinTS address for this bank code. Enter the address yourself.'),
+                       'tip' => t('Tip: your IBAN gives the right bank code and the address in one step.'), 'fail' => t('The search is not available right now. Enter the bank code and the address yourself.')],
+                      JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP);
+    echo <<<JS
+<script>(function(){
+var T=$tx,q=document.getElementById("fsearch"),res=document.getElementById("fres"),st=document.getElementById("fstat"),
+    nm=document.getElementById("fname"),blz=document.getElementById("fblz"),url=document.getElementById("furl"),timer=0,seq=0,auto="";
+function say(t){st.textContent=t}
+function esc(s){var d=document.createElement("div");d.textContent=s;return d.innerHTML}
+function fill(r,msg){
+  if(!nm.value||nm.value===auto){nm.value=r.name;auto=r.name}
+  blz.value=r.blz;url.value=r.url;res.hidden=true;res.innerHTML="";
+  say(msg||T.found.replace("%1\$s",r.name).replace("%2\$s",r.blz));
+}
+function show(rows,exact){
+  res.innerHTML="";
+  rows.forEach(function(r){var b=document.createElement("button");b.type="button";b.setAttribute("role","option");
+    b.innerHTML=esc(r.name)+(r.city?" · "+esc(r.city):"")+" · "+esc(r.blz)+"<small>"+esc(r.url)+"</small>";
+    b.addEventListener("click",function(){fill(r)});res.appendChild(b)});
+  res.hidden=!rows.length;
+}
+function ask(term,done){
+  var n=++seq;
+  fetch("?p=bank&a=fints_find&q="+encodeURIComponent(term),{credentials:"same-origin",headers:{Accept:"application/json"}})
+    .then(function(r){if(!r.ok)throw 0;return r.json()}).then(function(j){if(n===seq)done(j)}).catch(function(){if(n===seq)say(T.fail)});
+}
+q.addEventListener("input",function(){
+  clearTimeout(timer);var v=q.value.trim();
+  if(v.length<2){res.hidden=true;res.innerHTML="";say(T.tip);return}
+  timer=setTimeout(function(){ask(v,function(j){
+    if(!j.rows.length){show([]);say(T.none);return}
+    var urls={};j.rows.forEach(function(r){urls[r.blz+" "+r.url]=1});
+    if(j.exact&&Object.keys(urls).length===1){fill(j.rows[0]);return}      // an IBAN or a full bank code names one bank
+    show(j.rows);say(T.pick);
+  })},220);
+});
+q.addEventListener("keydown",function(e){
+  if(e.key==="Enter"){e.preventDefault();var b=res.querySelector("button");if(b&&!res.hidden)b.click()}
+  if(e.key==="ArrowDown"){var b=res.querySelector("button");if(b){e.preventDefault();b.focus()}}
+});
+res.addEventListener("keydown",function(e){
+  var b=document.activeElement;
+  if(e.key==="ArrowDown"&&b.nextElementSibling){e.preventDefault();b.nextElementSibling.focus()}
+  if(e.key==="ArrowUp"){e.preventDefault();(b.previousElementSibling||q).focus()}
+  if(e.key==="Escape"){res.hidden=true;q.focus()}
+});
+blz.addEventListener("input",function(){                                    // a typed bank code fills the address when there is none
+  var v=blz.value.replace(/\s+/g,"");if(!/^\d{8}$/.test(v)||url.value)return;
+  ask(v,function(j){var u={};j.rows.forEach(function(r){u[r.url]=1});
+    if(j.rows.length&&Object.keys(u).length===1){url.value=j.rows[0].url;if(!nm.value){nm.value=j.rows[0].name;auto=nm.value}say(T.found.replace("%1\$s",j.rows[0].name).replace("%2\$s",v))}
+    else say(T.noaddr)});
+});
+})();</script>
+JS;
 }
 
 function fintsPinField(): string {

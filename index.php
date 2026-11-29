@@ -605,6 +605,9 @@ $pdo->exec('CREATE INDEX IF NOT EXISTS contracts_object ON contracts(object_id)'
 $pdo->exec('CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)');
 // Bank connections through FinTS (no PIN is ever stored here).
 $pdo->exec('CREATE TABLE IF NOT EXISTS fints_conn(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, bank_code TEXT NOT NULL, url TEXT NOT NULL, user_id TEXT NOT NULL, tan_mode INTEGER, tan_medium TEXT, tan_name TEXT)');
+// The bank list for the address lookup of the FinTS connections (loaded from a file, see fints.php).
+$pdo->exec('CREATE TABLE IF NOT EXISTS fints_banks(blz TEXT NOT NULL, bic TEXT, name TEXT NOT NULL, city TEXT, url TEXT NOT NULL)');
+$pdo->exec('CREATE INDEX IF NOT EXISTS fints_banks_blz ON fints_banks(blz)');
 // Fetching from the bank (additive, nullable columns): which accounts of a connection are imported, and a note on bank entries that need a look before booking.
 foreach ([['fints_conn', 'accounts'], ['bank_rows', 'note']] as [$tb, $col])
     if (!in_array($col, array_column($pdo->query("PRAGMA table_info($tb)")->fetchAll(), 'name'), true)) $pdo->exec("ALTER TABLE $tb ADD COLUMN $col TEXT");
@@ -1807,6 +1810,8 @@ if ($a === 'template' && isset($E[$p])) {
     echo "\xEF\xBB\xBF" . implode(';', array_map('plainLabel', $E[$p]['fields'])) . "\r\n";
     exit;
 }
+
+if ($p === 'bank' && $a === 'fints_find' && function_exists('fintsFind')) fintsFind($pdo);   // suggestions while typing the bank (JSON, exits)
 
 if ($a === 'rows' && isset($E[$p]) && empty($E[$p]['nosearch'])) {          // next batch of a list, for scrolling and searching
     session_write_close();
