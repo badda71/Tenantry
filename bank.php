@@ -102,6 +102,10 @@ function patternLines(?string $s): array {
 function patternRegex(string $p): string { return '~' . preg_replace('/(?<!\\\\)~/', '\\\\~', $p) . '~iu'; }
 function patternValid(string $p): bool { return @preg_match(patternRegex($p), '') !== false; }
 function bankPatterns(?string $s): array { return array_values(array_filter(patternLines($s), 'patternValid')); }
+/** The pattern lines among $patterns that match the text. */
+function matchingPatterns(array $patterns, string $text): array {
+    return array_values(array_filter($patterns, fn($p) => @preg_match(patternRegex($p), $text) === 1));
+}
 function anyMatch(array $patterns, string $text): bool {
     foreach ($patterns as $p) if (@preg_match(patternRegex($p), $text) === 1) return true;
     return false;
@@ -422,12 +426,12 @@ function ruleMatches(array $rule, float $amount, string $mt): bool {
  */
 function bankClassify(array $r, array $ctx): array {
     $mt = bankMatchText($r); $amount = (float)$r['amount'];
-    $res = ['kind' => 'review', 'tenant' => null, 'contract' => null, 'cands' => [], 'why' => '', 'how' => ''];
+    $res = ['kind' => 'review', 'tenant' => null, 'contract' => null, 'cands' => [], 'hits' => [], 'why' => '', 'how' => ''];
 
-    $tHit = []; $cHit = [];
-    foreach ($ctx['contracts'] as $cid => $c) if ($c['pat'] && anyMatch($c['pat'], $mt)) { $cHit[] = $cid; $tHit[$c['tenant_id']] = true; }
-    foreach ($ctx['tenants'] as $tid => $t) if ($t['pat'] && anyMatch($t['pat'], $mt)) $tHit[$tid] = true;
-    $res['cands'] = array_keys($tHit);
+    $tHit = []; $cHit = []; $hits = [];     // hits: every pattern line that matched, as [table, id, line], so a wrong one can be fixed in the review
+    foreach ($ctx['contracts'] as $cid => $c) if ($c['pat'] && ($m = matchingPatterns($c['pat'], $mt))) { $cHit[] = $cid; $tHit[$c['tenant_id']] = true; foreach ($m as $l) $hits[] = ['contracts', $cid, $l]; }
+    foreach ($ctx['tenants'] as $tid => $t) if ($t['pat'] && ($m = matchingPatterns($t['pat'], $mt))) { $tHit[$tid] = true; foreach ($m as $l) $hits[] = ['tenants', $tid, $l]; }
+    $res['cands'] = array_keys($tHit); $res['hits'] = $hits;
 
     $dec = $r['decision'] ?? null;
     if ($dec === 'assign') {
@@ -517,6 +521,33 @@ function bankSuggestions(array $g, array $allRows): array {
         $out[] = [$v, preg_quote($v, '~')];
     }
     return array_slice($out, 0, 6);
+}
+
+/** The pattern lines that matched the entries of a group, each with how many of the group's entries it matched. */
+function bankGroupHits(array $g): array {
+    $out = [];
+    foreach ($g['items'] as [$r, $c]) foreach ($c['hits'] ?? [] as [$tb, $id, $line]) {
+        $k = $tb . ':' . $id . ':' . $line;
+        $out[$k] ??= ['t' => $tb, 'id' => (int)$id, 'line' => $line, 'n' => 0];
+        $out[$k]['n']++;
+    }
+    return array_values($out);
+}
+
+/** Replaces one pattern line of a tenant or contract by $new, or removes it when $new is empty. Other lines stay as they are.
+ *  Returns 'ok', or 'gone' when that line (or the tenant/contract) is not there any more. */
+function bankFixPattern(PDO $pdo, string $table, int $id, string $old, string $new): string {
+    if (!in_array($table, ['tenants', 'contracts'], true)) return 'gone';
+    $st = $pdo->prepare("SELECT patterns FROM $table WHERE id=?"); $st->execute([$id]);
+    $raw = $st->fetchColumn();
+    if ($raw === false) return 'gone';
+    $lines = patternLines((string)$raw);
+    $k = array_search($old, $lines, true);
+    if ($k === false) return 'gone';
+    if ($new === '' || ($new !== $old && in_array($new, $lines, true))) unset($lines[$k]);    // removed, or the edited line already exists
+    else $lines[$k] = $new;
+    $pdo->prepare("UPDATE $table SET patterns=? WHERE id=?")->execute([implode("\n", $lines), $id]);
+    return 'ok';
 }
 
 function bankAddPattern(PDO $pdo, string $table, int $id, string $pat): bool {
@@ -640,6 +671,22 @@ function bankResolve(PDO $pdo, int $imp): void {
     $msgs = []; $warn = false; $decided = []; $nPat = 0; $nRule = 0;
     $upd = $pdo->prepare("UPDATE bank_rows SET decision=?, d_tenant=?, d_contract=? WHERE id=? AND import_id=?");
 
+    // First the pattern fixes (edit or remove), so that the decisions below and the new matching see the corrected patterns.
+    $fm = []; $nFix = 0; $fixed = [];
+    foreach ((array)($_POST['g'] ?? []) as $g) foreach ((array)($g['fix'] ?? []) as $f) {
+        $tb = (string)($f['t'] ?? ''); $fid = (int)($f['id'] ?? 0); $old = (string)($f['old'] ?? ''); $new = trim((string)($f['new'] ?? ''));
+        if (!in_array($tb, ['tenants', 'contracts'], true) || !$fid || $old === '') continue;
+        $del = !empty($f['del']) || $new === '';
+        if (!$del && $new === $old) continue;                                                // untouched
+        $key = $tb . ':' . $fid . ':' . $old; if (isset($fixed[$key])) continue; $fixed[$key] = true;   // the same pattern can be shown in several groups
+        $own = $tb === 'contracts' ? bankLabel(['tenant' => $ctx['contracts'][$fid]['tenant_id'] ?? 0, 'contract' => isset($ctx['contracts'][$fid]) ? $fid : null], $ctx) : ($ctx['tenants'][$fid]['name'] ?? '?');
+        if (!$del && !patternValid($new)) { $fm[] = t('“%s” is not a valid regular expression, so that pattern was not changed.', $new); $warn = true; continue; }
+        if (bankFixPattern($pdo, $tb, $fid, $old, $del ? '' : $new) !== 'ok') { $fm[] = t('The pattern “%1$s” of %2$s was not found any more, so it was left alone.', $old, $own); $warn = true; continue; }
+        $nFix++;
+        $fm[] = $del ? t('Removed the pattern “%1$s” from %2$s.', $old, $own) : t('Changed the pattern “%1$s” of %2$s to “%3$s”.', $old, $own, $new);
+    }
+    if ($nFix) $ctx = bankContext($pdo);
+
     foreach ((array)($_POST['g'] ?? []) as $g) {
         $act = (string)($g['act'] ?? '');
         $ids = array_values(array_filter(array_map('intval', (array)($g['rows'] ?? []))));
@@ -676,11 +723,12 @@ function bankResolve(PDO $pdo, int $imp): void {
         if ($b['kind'] === 'review' && $c['kind'] !== 'review') $resolved++;
         elseif ($b['kind'] === 'matched' && ($c['kind'] !== 'matched' || $c['tenant'] !== $b['tenant'])) $disturbed++;
     }
-    array_unshift($msgs, t('Saved your decisions for %s.', plural(count($decided), 'entry', 'entries'))
+    $head = ($decided || !$nFix) ? [t('Saved your decisions for %s.', plural(count($decided), 'entry', 'entries'))
         . ($nPat ? ' ' . t('%s added to tenants/contracts.', plural($nPat, 'pattern', 'patterns')) : '')
-        . ($nRule ? ' ' . t('%s created (see Settings).', plural($nRule, 'ignore rule', 'ignore rules')) : ''));
-    if ($resolved) $msgs[] = t('The new patterns also resolved %s automatically.', plural($resolved, 'other entry', 'other entries'));
-    if ($disturbed) { $msgs[] = t('Warning: the new patterns also match %s that were assigned to another tenant. Check the lists below.', plural($disturbed, 'entry', 'entries')); $warn = true; }
+        . ($nRule ? ' ' . t('%s created (see Settings).', plural($nRule, 'ignore rule', 'ignore rules')) : '')] : [];
+    $msgs = array_merge($head, $fm, $msgs);
+    if ($resolved) $msgs[] = $nFix ? t('The pattern changes also resolved %s automatically.', plural($resolved, 'other entry', 'other entries')) : t('The new patterns also resolved %s automatically.', plural($resolved, 'other entry', 'other entries'));
+    if ($disturbed) { $msgs[] = $nFix ? t('Warning: the pattern changes also affect %s that were matched before. Check the lists below.', plural($disturbed, 'entry', 'entries')) : t('Warning: the new patterns also match %s that were assigned to another tenant. Check the lists below.', plural($disturbed, 'entry', 'entries')); $warn = true; }
     go('bank', implode("\n", $msgs), '&a=review&imp=' . $imp, $warn);
 }
 
@@ -870,6 +918,27 @@ function bankTargetOptions(array $ctx, array $cands): string {
     return $html;
 }
 
+/** The block of a decision card that lists the patterns that matched its entries, to edit or remove them. */
+function bankFixBlock(int $i, array $fix, array $ctx, bool $conflict): string {
+    if (!$fix) return '';
+    $label = function (array $f) use ($ctx): string {
+        if ($f['t'] === 'contracts') { $c = $ctx['contracts'][$f['id']] ?? null; return ($c ? ($ctx['tenants'][$c['tenant_id']]['name'] ?? '?') . ' → #' . $f['id'] . ' ' . $c['title'] : '?') . ' · ' . t('contract pattern'); }
+        return ($ctx['tenants'][$f['id']]['name'] ?? '?') . ' · ' . t('tenant pattern');
+    };
+    usort($fix, fn($a, $b) => strcmp($label($a), $label($b)) ?: strcmp($a['line'], $b['line']));
+    $o = '<div class="wide pfix"><p style="margin:0 0 .25rem"><b>' . h(t('Patterns that matched these entries')) . '</b></p>'
+       . '<p class="note" style="margin:0 0 .5rem">' . h(($conflict ? t('Several tenants match, so one of these patterns is probably too broad.') . ' ' : '') . t('Edit a pattern, or tick “Remove” if it matched wrongly. When you click “Apply decisions”, the entries are matched again.')) . '</p>';
+    foreach ($fix as $k => $f) {
+        $n = 'g[' . $i . '][fix][' . $k . ']';
+        $o .= '<div class="pf"><div class="own">' . h($label($f)) . '</div>'
+           . '<input class="fixpat" name="' . $n . '[new]" value="' . h($f['line']) . '" spellcheck="false" autocomplete="off" aria-label="' . h(t('Pattern (regular expression, not case-sensitive)')) . '">'
+           . '<label class="inline"><input type="checkbox" class="fixdel" name="' . $n . '[del]" value="1"><span>' . h(t('Remove')) . '</span></label>'
+           . '<input type="hidden" name="' . $n . '[t]" value="' . $f['t'] . '"><input type="hidden" name="' . $n . '[id]" value="' . (int)$f['id'] . '"><input type="hidden" name="' . $n . '[old]" value="' . h($f['line']) . '">'
+           . '<small class="fixlive mute"></small></div>';
+    }
+    return $o . '</div>';
+}
+
 function bankReview(PDO $pdo, int $imp): void {
     $im = bankImportRow($pdo, $imp);
     if (!$im) { echo '<h1>' . t('Bank import') . '</h1><p class="empty">' . t('Import not found.') . ' <a href="?p=bank">' . t('Back to Bank import') . '</a>.</p>'; return; }
@@ -917,20 +986,25 @@ function bankReview(PDO $pdo, int $imp): void {
     if (!$rev) { echo '<p class="empty">' . h($matched || $ign ? t('Nothing needs your decision. Check the lists above and click “Book”.') : t('Nothing needs your decision.')) . '</p>'; }
     else {
         $groups = bankGroups($rev, $rows);
+        $pos = []; foreach ($rows as $n => $r) $pos[(int)$r['id']] = $n;      // position of an entry in BANK_TEXTS, for the live counts of the pattern block
+        echo '<style>.pfix{border:1px solid var(--line);border-radius:6px;padding:.6rem .75rem;background:var(--bg)}.pf{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:.3rem .75rem;align-items:center;padding:.4rem 0;border-top:1px solid var(--line)}'
+           . '.pf .own{grid-column:1/-1;font-weight:600;word-break:break-word}.pf .fixpat{min-width:0}.pf .fixlive{grid-column:1/-1;margin:0;font-size:.9rem}.fixpat.off{opacity:.5;text-decoration:line-through}'
+           . '@media(min-width:700px){.pf{grid-template-columns:minmax(10rem,1fr) minmax(12rem,1.5fr) auto}.pf .own{grid-column:auto;font-weight:400}}</style>';
         echo '<h2>' . t('Entries that need your decision') . '</h2><p class="note" style="margin:0 0 1rem">' . t('For each group, choose to ignore it or assign it to a tenant or contract. Tick “Remember” to store the pattern, so such entries are matched automatically next time.') . ' '
            . t('Entries from the same sender (same IBAN) are grouped; untick an entry to leave it out of the decision. Groups left on “Decide later” stay in the list.') . '</p>'
            . '<form method="post" action="?p=bank&a=resolve&imp=' . $imp . '">' . csrf();
         foreach ($groups as $i => $g) {
-            $cands = array_keys($g['cands']); $sugg = bankSuggestions($g, $rows); $first = $g['items'][0][0];
-            echo '<div class="card grp"><h3>' . ($g['iban'] ? 'IBAN ' . h(trim(chunk_split($g['iban'], 4, ' '))) : h(scut($first['descr'], 90))) . ' <span class="mute">· ' . plural(count($g['items']), 'entry', 'entries') . '</span></h3>'
+            $cands = array_keys($g['cands']); $sugg = bankSuggestions($g, $rows); $first = $g['items'][0][0]; $conflict = count($cands) > 1;
+            echo '<div class="card grp" data-rows="' . h(implode(',', array_map(fn($it) => $pos[(int)$it[0]['id']], $g['items']))) . '"><h3>' . ($g['iban'] ? 'IBAN ' . h(trim(chunk_split($g['iban'], 4, ' '))) : h(scut($first['descr'], 90))) . ' <span class="mute">· ' . plural(count($g['items']), 'entry', 'entries') . '</span></h3>'
                . '<div class="scroll"><table><thead><tr><th></th><th>' . t('Date') . '</th><th class="num">' . t('Amount') . '</th><th>' . t('Entry') . '</th></tr></thead><tbody>';
             foreach ($g['items'] as [$r, $c])
                 echo '<tr><td><input type="checkbox" name="g[' . $i . '][rows][]" value="' . (int)$r['id'] . '" checked></td><td>' . h(dmy($r['pay_date'])) . '</td><td class="num">' . h(money($r['amount']))
                    . '</td><td class="wrap" title="' . h(squash(implode(' ', bankCols($r)))) . '">' . h(scut($r['descr'], 160)) . ($c['why'] ? '<br><small>' . h($c['why']) . '</small>' : '') . '</td></tr>';
-            echo '</tbody></table></div><div class="form">'
+            echo '</tbody></table></div><div class="form">' . bankFixBlock($i, bankGroupHits($g), $ctx, $conflict)
                . '<label><span>' . t('Decision') . '</span><select name="g[' . $i . '][act]"><option value="">' . t('Decide later') . '</option><option value="assign">' . t('Assign to tenant / contract') . '</option><option value="ignore">' . t('Ignore') . '</option></select></label>'
                . '<label><span>' . t('Assign to') . '</span><select name="g[' . $i . '][target]">' . bankTargetOptions($ctx, $cands) . '</select></label>'
-               . '<label class="wide inline"><input type="checkbox" name="g[' . $i . '][remember]" value="1"' . ($sugg ? ' checked' : '') . '><span>' . t('Remember for future imports (assign: add the pattern to the tenant/contract; ignore: create an auto-ignore rule)') . '</span></label>'
+               . '<label class="wide inline"><input type="checkbox" name="g[' . $i . '][remember]" value="1"' . ($sugg && !$conflict ? ' checked' : '') . '><span>' . t('Remember for future imports (assign: add the pattern to the tenant/contract; ignore: create an auto-ignore rule)') . '</span></label>'
+               . ($conflict ? '<p class="note wide" style="margin:0">' . h(t('Adding a pattern would not stop the other tenant’s pattern from matching. Fix the patterns above first.')) . '</p>' : '')
                . '<label class="wide"><span>' . t('Pattern (regular expression, not case-sensitive)') . '</span><input class="pat" name="g[' . $i . '][pat]" value="' . h($sugg[0][1] ?? '') . '" spellcheck="false" autocomplete="off"></label>';
             if ($sugg) { echo '<div class="wide"><small class="mute">' . t('Suggestions:') . '</small> '; foreach ($sugg as [$l, $p]) echo '<button type="button" class="chip" data-pat="' . h($p) . '">' . h($l) . '</button>'; echo '</div>'; }
             echo '<p class="live wide mute"></p></div></div>';
@@ -944,8 +1018,19 @@ var re;try{re=new RegExp(p,'i');}catch(e){o.textContent=@@BADRE@@;return;}
 var n=0;for(var k=0;k<T.length;k++)if(re.test(T[k]))n++;o.textContent=@@MATCHES@@.replace('%1$d',n).replace('%2$d',T.length);}
 document.addEventListener('input',function(e){var c=e.target.closest&&e.target.closest('.grp');if(c&&e.target.classList.contains('pat'))upd(c);});
 document.addEventListener('click',function(e){var b=e.target.closest?e.target.closest('.chip'):null;if(!b)return;var c=b.closest('.grp');c.querySelector('.pat').value=b.getAttribute('data-pat');upd(c);});
+function fixLive(r){var i=r.querySelector('.fixpat'),d=r.querySelector('.fixdel'),o=r.querySelector('.fixlive'),g=r.closest('.grp');if(!i||!d||!o||!g)return;
+var p=i.value.trim();if(d.checked||!p){o.textContent=@@REMOVED@@;i.classList.add('off');return;}i.classList.remove('off');
+var re;try{re=new RegExp(p,'i');}catch(e){o.textContent=@@BADRE@@;return;}
+var ix=(g.getAttribute('data-rows')||'').split(',').filter(Boolean).map(Number),ng=0,nf=0,k;
+for(k=0;k<ix.length;k++)if(re.test(T[ix[k]]))ng++;for(k=0;k<T.length;k++)if(re.test(T[k]))nf++;
+o.textContent=@@GROUPMATCH@@.replace('%1$d',ng).replace('%2$d',ix.length).replace('%3$d',nf).replace('%4$d',T.length);}
+document.addEventListener('input',function(e){var r=e.target.closest&&e.target.closest('.pf');if(r&&e.target.classList.contains('fixpat'))fixLive(r);});
+document.addEventListener('change',function(e){var r=e.target.closest&&e.target.closest('.pf');if(r&&e.target.classList.contains('fixdel'))fixLive(r);});
+document.querySelectorAll('.pf').forEach(fixLive);
 document.querySelectorAll('.grp').forEach(upd);})();
 JS, ['@@BADRE@@' => json_encode(t('This is not a valid regular expression.'), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP),
-             '@@MATCHES@@' => json_encode(t('This pattern matches %1$d of %2$d entries in this file.'), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP)]) . '</script>';
+             '@@MATCHES@@' => json_encode(t('This pattern matches %1$d of %2$d entries in this file.'), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP),
+             '@@REMOVED@@' => json_encode(t('This pattern will be removed.'), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP),
+             '@@GROUPMATCH@@' => json_encode(t('Matches %1$d of %2$d entries in this group and %3$d of %4$d in this file.'), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP)]) . '</script>';
     }
 }
