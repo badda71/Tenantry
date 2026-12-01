@@ -18,6 +18,8 @@ const FINTS_WAIT = 900;       // seconds a pending TAN stays valid in the sessio
 const FINTS_FIRST_DAYS = 30;  // first fetch of an account: this many days back
 const FINTS_OVERLAP = 7;      // later fetches start this many days before the previous one (bookings that are already known are skipped)
 const FINTS_MAXKNOWN = 30;    // accounts remembered per connection
+const FINTS_HIST = 20;        // fetches remembered per account (to find the last one that still counts)
+const FINTS_RETRY = 90;       // an undone fetch is fetched again only while it is not older than this many days
 const FINTS_BANKFILE = 6291456;    // largest bank list file accepted (bytes)
 const FINTS_FIND = 12;        // bank suggestions shown while typing
 
@@ -184,7 +186,10 @@ function fintsConns(PDO $pdo): array { return $pdo->query('SELECT * FROM fints_c
 
 /** Identifies an account: its IBAN, or the account number when the bank gives no IBAN. */
 function fintsKey(\Fhp\Model\SEPAAccount $x): string { return (string)($x->getIban() ?: $x->getAccountNumber()); }
-/** Accounts of a connection as remembered: [['key', 'iban', 'name', 'label', 'on' => selected for import, 'last' => day of the last fetch]]. */
+/**
+ * Accounts of a connection as remembered: [['key', 'iban', 'name', 'label', 'on' => selected for import, 'last' => day of the last fetch,
+ * 'hist' => the fetches, see fintsHistory()]].
+ */
 function fintsStored(array $conn): array {
     $a = json_decode((string)($conn['accounts'] ?? ''), true);
     return is_array($a) ? $a : [];
@@ -199,10 +204,55 @@ function fintsRemember(PDO $pdo, array $conn, array $found): array {
     foreach ($found as $f) {
         $o = $old[$f['key']] ?? null;
         $label = $n === 1 ? $conn['name'] : $conn['name'] . ' · ' . ($f['name'] !== '' ? $f['name'] : '…' . substr($f['key'], -4));
-        $out[] = ['key' => $f['key'], 'iban' => $f['iban'], 'name' => $f['name'], 'label' => $o['label'] ?? $label, 'on' => !empty($o['on']), 'last' => $o['last'] ?? ''];
+        $out[] = ['key' => $f['key'], 'iban' => $f['iban'], 'name' => $f['name'], 'label' => $o['label'] ?? $label, 'on' => !empty($o['on']), 'last' => $o['last'] ?? '', 'hist' => $o['hist'] ?? []];
     }
     fintsSaveStored($pdo, (int)$conn['id'], $out);
     return $out;
+}
+
+/**
+ * The fetches of an account, oldest first: [['d' => day of the fetch, 'f' => first day asked for, 'imp' => the import it made, 0 when nothing was new]].
+ * A plain 'last' from before this list existed counts as one fetch that covers everything up to that day.
+ */
+function fintsHistory(array $a): array {
+    $ok = fn($d) => is_string($d) && preg_match('/^\d{4}-\d\d-\d\d$/', $d) && strtotime($d) !== false;
+    $h = [];
+    foreach ((array)($a['hist'] ?? []) as $e) if (is_array($e) && $ok($e['d'] ?? null)) $h[] = ['d' => $e['d'], 'f' => ($e['f'] ?? null) === '' ? '' : ($ok($e['f'] ?? null) ? $e['f'] : $e['d']), 'imp' => (int)($e['imp'] ?? 0)];
+    if (!$h && $ok($a['last'] ?? null)) $h[] = ['d' => $a['last'], 'f' => '', 'imp' => 0];
+    return $h;
+}
+function fintsDayNo(string $d): int { return $d === '' ? -1000000 : intdiv(strtotime($d . ' 00:00:00 UTC'), 86400); }
+
+/**
+ * What the fetches of an account add up to. A fetch counts when it succeeded and its import was not undone, discarded or deleted since.
+ * 'last' is the day of the last such fetch ('' = none). 'from' is the first day the next fetch asks for ('' = first time): a few days before
+ * 'last', or earlier when an undone fetch left days that no completed fetch covers, so that those bookings are fetched again.
+ */
+function fintsSince(PDO $pdo, array $a): array {
+    $h = fintsHistory($a);
+    $ids = array_values(array_unique(array_filter(array_column($h, 'imp'))));
+    $alive = [];
+    if ($ids) foreach ($pdo->query('SELECT id, status FROM bank_imports WHERE id IN (' . implode(',', array_map('intval', $ids)) . ')') as $r) $alive[(int)$r['id']] = $r['status'] !== 'undone';
+    $good = $lost = [];
+    foreach ($h as $e) { if ($e['imp'] === 0 || !empty($alive[$e['imp']])) $good[] = $e; else $lost[] = $e; }
+    $last = $good ? max(array_column($good, 'd')) : '';
+    $cov = [];                                           // days covered by the completed fetches, as sorted, merged ranges of day numbers
+    foreach ($good as $e) $cov[] = [fintsDayNo($e['f']), fintsDayNo($e['d'])];
+    usort($cov, fn($x, $y) => $x[0] <=> $y[0]);
+    $m = [];
+    foreach ($cov as [$s, $t]) {
+        $k = count($m) - 1;
+        if ($k >= 0 && $s <= $m[$k][1] + 1) $m[$k][1] = max($m[$k][1], $t); else $m[] = [$s, $t];
+    }
+    $from = $good ? fintsDayNo($last) - FINTS_OVERLAP : null;
+    $limit = date('Y-m-d', strtotime('-' . FINTS_RETRY . ' days'));
+    foreach ($lost as $e) {                              // the first day of an undone fetch that no completed fetch covers
+        if ($e['d'] < $limit) continue;
+        $x = fintsDayNo($e['f']);
+        foreach ($m as [$s, $t]) if ($s <= $x && $x <= $t) $x = $t + 1;
+        if ($x <= fintsDayNo($e['d'])) $from = $from === null ? $x : min($from, $x);
+    }
+    return ['last' => $last, 'from' => $from === null ? '' : gmdate('Y-m-d', $from * 86400)];
 }
 
 /** In-memory log of everything the library says (it masks user name and PIN itself). */
@@ -391,11 +441,11 @@ function fintsFlagDuplicates(PDO $pdo, array $entries): array {
     return $entries;
 }
 
-/** First day to ask for: the one typed in, else a few days before the last fetch of this account, else the last 30 days. */
+/** First day to ask for: the one typed in, else the one worked out from the earlier fetches of this account (see fintsSince()), else the last 30 days. */
 function fintsFrom(array $S, string $key): string {
     if (($S['from'] ?? '') !== '') return $S['from'];
-    $last = (string)($S['meta'][$key]['last'] ?? '');
-    return date('Y-m-d', strtotime($last !== '' ? $last . ' -' . FINTS_OVERLAP . ' days' : '-' . FINTS_FIRST_DAYS . ' days'));
+    $from = (string)($S['meta'][$key]['from'] ?? '');
+    return $from !== '' ? $from : date('Y-m-d', strtotime('-' . FINTS_FIRST_DAYS . ' days'));
 }
 
 /** Runs the test or the fetch as far as it goes. Returns the action that needs a TAN, or null when everything is finished. */
@@ -456,13 +506,13 @@ function fintsStage(PDO $pdo, array $conn, array $S): void {
         $n = count($S['found']);
         go('bank', $n ? tn($n, 'The bank lists %d account. Tick the ones to import below, then fetch again.', 'The bank lists %d accounts. Tick the ones to import below, then fetch again.', $n) : t('The bank listed no accounts for this user.'), '&a=fints', $n === 0);
     }
-    $today = date('Y-m-d'); $msgs = []; $ids = []; $warn = false; $okKeys = [];
+    $today = date('Y-m-d'); $msgs = []; $ids = []; $warn = false; $done = [];
     foreach ($S['res'] as $r) {
         $label = (string)($S['meta'][$r['key']]['label'] ?? $conn['name']);
         if ($r['err'] !== '') { $msgs[] = $label . ': ' . $r['err']; $warn = true; continue; }
         $ent = fintsFlagDuplicates($pdo, $r['ent']);
         $res = bankStage($pdo, $ent, [], t('Bank fetch %1$s – %2$s', dmy($r['from']), dmy($today)), $label);
-        $okKeys[] = $r['key'];
+        $done[$r['key']] = ['d' => $today, 'f' => $r['from'], 'imp' => (int)$res['id']];
         if ($res['read'] === 0) { $msgs[] = $label . ': ' . t('no bookings in this period.'); continue; }
         $flagged = 0;
         if ($res['id']) { $q = $pdo->prepare('SELECT COUNT(*) FROM bank_rows WHERE import_id=? AND note IS NOT NULL'); $q->execute([$res['id']]); $flagged = (int)$q->fetchColumn(); }
@@ -470,7 +520,10 @@ function fintsStage(PDO $pdo, array $conn, array $S): void {
                 . ($flagged ? ' ' . tn($flagged, '%d looks like a payment that is already booked and waits for your decision.', '%d look like payments that are already booked and wait for your decision.', $flagged) : '');
         if ($res['id']) $ids[] = $res['id'];
     }
-    foreach ($stored as &$a) if (in_array($a['key'], $okKeys, true)) $a['last'] = $today;   // the next fetch starts from here (minus a few days of overlap)
+    foreach ($stored as &$a) if (isset($done[$a['key']])) {   // the next fetch continues from here (minus a few days of overlap), unless this one is undone
+        $a['hist'] = array_slice(array_merge(fintsHistory($a), [$done[$a['key']]]), -FINTS_HIST);
+        $a['last'] = $today;                                  // still kept for older versions of the script
+    }
     unset($a);
     fintsSaveStored($pdo, $id, $stored);
     go('bank', implode("\n", $msgs), count($ids) === 1 ? '&a=review&imp=' . $ids[0] : '', $warn);
@@ -576,7 +629,7 @@ function fintsRun(PDO $pdo, int $id, string $mode = 'test'): void {
             if (!$d || $d->format('Y-m-d') !== $from || $from > date('Y-m-d')) go('bank', t('Enter a valid start date that is not in the future, or leave it empty.'), $back, true);
             $S['from'] = $from;
         }
-        foreach (fintsStored($conn) as $a) if (!empty($a['on'])) { $S['sel'][] = $a['key']; $S['meta'][$a['key']] = ['label' => $a['label'], 'last' => $a['last'] ?? '']; }
+        foreach (fintsStored($conn) as $a) if (!empty($a['on'])) { $S['sel'][] = $a['key']; $S['meta'][$a['key']] = ['label' => $a['label'], 'from' => fintsSince($pdo, $a)['from']]; }
     }
     unset($_SESSION['fints_run'], $_SESSION['fints_view']);
     set_time_limit(240);
@@ -710,7 +763,7 @@ function fintsFetchCard(PDO $pdo): bool {
     $first = true;
     foreach ($conns as $c) {
         $i = (int)$c['id']; $acc = fintsStored($c); $on = array_values(array_filter($acc, fn($a) => !empty($a['on'])));
-        $last = $on ? max(array_map(fn($a) => (string)($a['last'] ?? ''), $on)) : '';
+        $last = $on ? max(array_map(fn($a) => fintsSince($pdo, $a)['last'], $on)) : '';   // the last completed fetch: undone ones do not count
         echo '<div style="padding:.7rem 0 .2rem;' . ($first ? '' : 'border-top:1px solid var(--line);margin-top:.5rem') . '"><b>' . h($c['name']) . '</b>';
         $first = false;
         if ($c['tan_mode'] === null) {
