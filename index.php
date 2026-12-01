@@ -694,7 +694,7 @@ function cleanRow(array $ent, array $in, PDO $pdo, bool $import = false, int $id
         if ($f[1] === 'regex') $v = implode("\n", patternLines($v));
         if ($v === '') { if ($f[2]) $errs[$k] = t('Required.'); $vals[$k] = null; continue; }
         if ($import) $v = importValue($f, $v, $pdo);
-        if ($f[1] === 'regex') foreach (patternLines($v) as $line) if (!patternValid($line)) { $errs[$k] = (t('Not a valid regular expression:') . ' ') . $line; break; }
+        if ($f[1] === 'regex') foreach (patternLines($v) as $line) if (!patternValid($line)) { $errs[$k] = (t('Not a valid regular expression:') . ' ') . $line . ' ' . patternProblem($line); break; }
         if ($f[1] === 'email' && !filter_var($v, FILTER_VALIDATE_EMAIL)) $errs[$k] = t('Enter a valid email address.');
         if ($f[1] === 'date') { $d = DateTime::createFromFormat('Y-m-d', $v); if (!$d || $d->format('Y-m-d') !== $v) $errs[$k] = t('Enter a valid date.'); }
         if ($f[1] === 'number') { $v = str_replace(',', '.', $v); if (!is_numeric($v)) $errs[$k] = t('Enter a number.'); }
@@ -1812,6 +1812,7 @@ if ($a === 'template' && isset($E[$p])) {
 }
 
 if ($p === 'bank' && $a === 'fints_find' && function_exists('fintsFind')) fintsFind($pdo);   // suggestions while typing the bank (JSON, exits)
+if ($p === 'bank' && $a === 'pat_check' && function_exists('bankPatCheck')) bankPatCheck($pdo);       // live check of patterns in the import review (JSON, exits)
 
 if ($a === 'rows' && isset($E[$p]) && empty($E[$p]['nosearch'])) {          // next batch of a list, for scrolling and searching
     session_write_close();

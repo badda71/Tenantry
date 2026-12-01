@@ -101,6 +101,27 @@ function patternLines(?string $s): array {
 }
 function patternRegex(string $p): string { return '~' . preg_replace('/(?<!\\\\)~/', '\\\\~', $p) . '~iu'; }
 function patternValid(string $p): bool { return @preg_match(patternRegex($p), '') !== false; }
+/**
+ * Why a pattern cannot be used, for the user ('' = it can). The reason is PHP's own wording (English); a lookbehind of unlimited length,
+ * which JavaScript accepts but PHP does not, gets a hint how to write it instead.
+ */
+function patternProblem(string $p): string {
+    $why = '';
+    set_error_handler(function ($no, $str) use (&$why) { $why = $str; return true; });
+    try { $r = preg_match(patternRegex($p), ''); } finally { restore_error_handler(); }
+    if ($r !== false) return '';
+    $why = trim((string)preg_replace('/^preg_match\(\):\s*(Compilation failed:\s*)?/', '', $why));
+    $why = trim((string)preg_replace('/\s+at offset \d+$/', '', $why));          // the offset counts bytes, which is confusing for umlauts
+    if ($why === '') $why = preg_last_error_msg();
+    $out = '(' . $why . ')';
+    if (stripos($why, 'lookbehind') !== false) {
+        $re = '';   // (?<!X.*)Y = Y with no X anywhere before it, (?<=X.*)Y = Y with an X anywhere before it
+        if (preg_match('/^\(\?<([!=])([^()|]+)\.\*\)([^|]+)$/u', $p, $m)) $re = $m[1] === '!' ? '^(?:(?!' . $m[2] . ').)*' . $m[3] : $m[2] . '.*' . $m[3];
+        $out .= ' ' . ($re !== '' && patternValid($re) ? t('A lookbehind of unlimited length is not allowed. Write %s instead.', $re)
+                                                        : t('A lookbehind of unlimited length such as (?<!A.*)B is not allowed. Write ^(?:(?!A).)*B instead (B with no A anywhere before it).'));
+    }
+    return $out;
+}
 function bankPatterns(?string $s): array { return array_values(array_filter(patternLines($s), 'patternValid')); }
 /** The pattern lines among $patterns that match the text. */
 function matchingPatterns(array $patterns, string $text): array {
@@ -680,7 +701,7 @@ function bankResolve(PDO $pdo, int $imp): void {
         if (!$del && $new === $old) continue;                                                // untouched
         $key = $tb . ':' . $fid . ':' . $old; if (isset($fixed[$key])) continue; $fixed[$key] = true;   // the same pattern can be shown in several groups
         $own = $tb === 'contracts' ? bankLabel(['tenant' => $ctx['contracts'][$fid]['tenant_id'] ?? 0, 'contract' => isset($ctx['contracts'][$fid]) ? $fid : null], $ctx) : ($ctx['tenants'][$fid]['name'] ?? '?');
-        if (!$del && !patternValid($new)) { $fm[] = t('“%s” is not a valid regular expression, so that pattern was not changed.', $new); $warn = true; continue; }
+        if (!$del && !patternValid($new)) { $fm[] = t('“%s” is not a valid regular expression, so that pattern was not changed.', $new) . ' ' . patternProblem($new); $warn = true; continue; }
         if (bankFixPattern($pdo, $tb, $fid, $old, $del ? '' : $new) !== 'ok') { $fm[] = t('The pattern “%1$s” of %2$s was not found any more, so it was left alone.', $old, $own); $warn = true; continue; }
         $nFix++;
         $fm[] = $del ? t('Removed the pattern “%1$s” from %2$s.', $old, $own) : t('Changed the pattern “%1$s” of %2$s to “%3$s”.', $old, $own, $new);
@@ -692,7 +713,7 @@ function bankResolve(PDO $pdo, int $imp): void {
         $ids = array_values(array_filter(array_map('intval', (array)($g['rows'] ?? []))));
         if (($act !== 'ignore' && $act !== 'assign') || !$ids) continue;
         $pat = trim((string)($g['pat'] ?? '')); $remember = !empty($g['remember']);
-        if ($remember && $pat !== '' && !patternValid($pat)) { $msgs[] = t('“%s” is not a valid regular expression, so that group was not changed.', $pat); $warn = true; continue; }
+        if ($remember && $pat !== '' && !patternValid($pat)) { $msgs[] = t('“%s” is not a valid regular expression, so that group was not changed.', $pat) . ' ' . patternProblem($pat); $warn = true; continue; }
         $tid = $cid = null;
         if ($act === 'assign') {
             $t = (string)($g['target'] ?? '');
@@ -939,6 +960,26 @@ function bankFixBlock(int $i, array $fix, array $ctx, bool $conflict): string {
     return $o . '</div>';
 }
 
+/**
+ * Live check of patterns for the review page (JSON, exits): for each pattern whether PHP accepts it and which entries of the import it matches,
+ * as positions in the list of entries the page sends along (BANK_TEXTS). It uses the same engine as the real matching, not the one of the browser.
+ */
+function bankPatCheck(PDO $pdo): void {
+    session_write_close();
+    $texts = array_map('bankMatchText', bankRows($pdo, (int)($_GET['imp'] ?? 0)));
+    $out = []; $seen = [];
+    foreach (array_slice((array)($_GET['pat'] ?? []), 0, 40) as $p) {
+        $p = trim((string)$p);
+        if ($p === '' || strlen($p) > 500 || isset($seen[$p])) continue;
+        $seen[$p] = true; $why = patternProblem($p); $hits = [];
+        if ($why === '') { $re = patternRegex($p); foreach ($texts as $n => $x) if (@preg_match($re, $x) === 1) $hits[] = $n; }
+        $out[] = ['p' => $p, 'err' => $why, 'hits' => $hits];
+    }
+    header('Content-Type: application/json; charset=utf-8'); header('Cache-Control: no-store');
+    echo json_encode($out, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+    exit;
+}
+
 function bankReview(PDO $pdo, int $imp): void {
     $im = bankImportRow($pdo, $imp);
     if (!$im) { echo '<h1>' . t('Bank import') . '</h1><p class="empty">' . t('Import not found.') . ' <a href="?p=bank">' . t('Back to Bank import') . '</a>.</p>'; return; }
@@ -1012,23 +1053,28 @@ function bankReview(PDO $pdo, int $imp): void {
         echo '<div class="btns"><button class="primary">' . t('Apply decisions') . '</button></div></form>';
         $texts = array_map('bankMatchText', $rows);
         echo '<script>window.BANK_TEXTS=' . json_encode($texts, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_HEX_TAG | JSON_HEX_AMP) . ';' . strtr(<<<'JS'
-(function(){var T=window.BANK_TEXTS||[];
+(function(){var N=(window.BANK_TEXTS||[]).length,U=@@URL@@,C=Object.create(null),Q=[],tm=0;
+function ask(o,p,cb){for(var k=0;k<Q.length;k++)if(Q[k].o===o){Q.splice(k,1);break;}
+if(C[p]){cb(C[p]);return;}Q.push({o:o,p:p,cb:cb});clearTimeout(tm);tm=setTimeout(flush,200);}
+function flush(){var q=Q,ps=[],k;Q=[];for(k=0;k<q.length;k++)if(ps.indexOf(q[k].p)<0)ps.push(q[k].p);
+for(var s=0;s<ps.length;s+=20)(function(ch){fetch(U+ch.map(function(p){return '&pat%5B%5D='+encodeURIComponent(p);}).join(''),{credentials:'same-origin',headers:{Accept:'application/json'}})
+.then(function(r){return r.json();}).then(function(d){d.forEach(function(x){C[x.p]=x;});q.forEach(function(e){if(ch.indexOf(e.p)>=0)e.cb(C[e.p]||null);});})
+.catch(function(){q.forEach(function(e){if(ch.indexOf(e.p)>=0)e.cb(null);});});})(ps.slice(s,s+20));}
 function upd(c){var i=c.querySelector('.pat'),o=c.querySelector('.live');if(!i||!o)return;var p=i.value.trim();if(!p){o.textContent='';return;}
-var re;try{re=new RegExp(p,'i');}catch(e){o.textContent=@@BADRE@@;return;}
-var n=0;for(var k=0;k<T.length;k++)if(re.test(T[k]))n++;o.textContent=@@MATCHES@@.replace('%1$d',n).replace('%2$d',T.length);}
+o.textContent='…';ask(i,p,function(r){if(i.value.trim()!==p)return;o.textContent=!r?'':r.err?@@BADRE@@+' '+r.err:@@MATCHES@@.replace('%1$d',r.hits.length).replace('%2$d',N);});}
 document.addEventListener('input',function(e){var c=e.target.closest&&e.target.closest('.grp');if(c&&e.target.classList.contains('pat'))upd(c);});
 document.addEventListener('click',function(e){var b=e.target.closest?e.target.closest('.chip'):null;if(!b)return;var c=b.closest('.grp');c.querySelector('.pat').value=b.getAttribute('data-pat');upd(c);});
 function fixLive(r){var i=r.querySelector('.fixpat'),d=r.querySelector('.fixdel'),o=r.querySelector('.fixlive'),g=r.closest('.grp');if(!i||!d||!o||!g)return;
 var p=i.value.trim();if(d.checked||!p){o.textContent=@@REMOVED@@;i.classList.add('off');return;}i.classList.remove('off');
-var re;try{re=new RegExp(p,'i');}catch(e){o.textContent=@@BADRE@@;return;}
-var ix=(g.getAttribute('data-rows')||'').split(',').filter(Boolean).map(Number),ng=0,nf=0,k;
-for(k=0;k<ix.length;k++)if(re.test(T[ix[k]]))ng++;for(k=0;k<T.length;k++)if(re.test(T[k]))nf++;
-o.textContent=@@GROUPMATCH@@.replace('%1$d',ng).replace('%2$d',ix.length).replace('%3$d',nf).replace('%4$d',T.length);}
+var ix=(g.getAttribute('data-rows')||'').split(',').filter(Boolean).map(Number);o.textContent='…';
+ask(i,p,function(x){if(i.value.trim()!==p||d.checked)return;if(!x){o.textContent='';return;}if(x.err){o.textContent=@@BADRE@@+' '+x.err;return;}
+var ng=x.hits.filter(function(h){return ix.indexOf(h)>=0;}).length;
+o.textContent=@@GROUPMATCH@@.replace('%1$d',ng).replace('%2$d',ix.length).replace('%3$d',x.hits.length).replace('%4$d',N);});}
 document.addEventListener('input',function(e){var r=e.target.closest&&e.target.closest('.pf');if(r&&e.target.classList.contains('fixpat'))fixLive(r);});
 document.addEventListener('change',function(e){var r=e.target.closest&&e.target.closest('.pf');if(r&&e.target.classList.contains('fixdel'))fixLive(r);});
 document.querySelectorAll('.pf').forEach(fixLive);
 document.querySelectorAll('.grp').forEach(upd);})();
-JS, ['@@BADRE@@' => json_encode(t('This is not a valid regular expression.'), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP),
+JS, ['@@URL@@' => json_encode('?p=bank&a=pat_check&imp=' . $imp), '@@BADRE@@' => json_encode(t('This is not a valid regular expression.'), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP),
              '@@MATCHES@@' => json_encode(t('This pattern matches %1$d of %2$d entries in this file.'), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP),
              '@@REMOVED@@' => json_encode(t('This pattern will be removed.'), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP),
              '@@GROUPMATCH@@' => json_encode(t('Matches %1$d of %2$d entries in this group and %3$d of %4$d in this file.'), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP)]) . '</script>';

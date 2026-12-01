@@ -404,6 +404,8 @@ return [
     'Suggestions:' => 'Vorschläge:',
     'Apply decisions' => 'Entscheidungen übernehmen',
     'This is not a valid regular expression.' => 'Das ist kein gültiger regulärer Ausdruck.',
+    'A lookbehind of unlimited length such as (?<!A.*)B is not allowed. Write ^(?:(?!A).)*B instead (B with no A anywhere before it).' => 'Ein Lookbehind unbegrenzter Länge wie (?<!A.*)B ist nicht erlaubt. Schreiben Sie stattdessen ^(?:(?!A).)*B (B, vor dem nirgends ein A steht).',
+    'A lookbehind of unlimited length is not allowed. Write %s instead.' => 'Ein Lookbehind unbegrenzter Länge ist nicht erlaubt. Schreiben Sie stattdessen %s.',
     'This pattern matches %1$d of %2$d entries in this file.' => 'Das Muster passt auf %1$d von %2$d Einträgen in dieser Datei.',
     'Rented to' => 'Vermietet an',
     'until' => 'bis',
