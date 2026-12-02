@@ -12,8 +12,8 @@ return [
 
     'currency'      => '€',
 
-    // Only for the bank connection (FinTS): the product registration number issued by
-    // Die Deutsche Kreditwirtschaft. It identifies this installation towards the banks and
-    // is deliberately kept here, not in the interface. Remove the // to use it.
-    // 'fints_product' => '',
+    // Only for the bank connection (FinTS): the FinTS service that talks to the banks for you
+    // (a separate small web service, see its README) and the API key it gave this application.
+    // The address must be https:// (http:// is only allowed for the same computer). Remove the // to use it.
+    // 'fints_service' => ['url' => 'https://fints.example.org', 'key' => 'fsk_…'],
 ];

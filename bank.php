@@ -112,7 +112,7 @@ function patternProblem(string $p): string {
     if ($r !== false) return '';
     $why = trim((string)preg_replace('/^preg_match\(\):\s*(Compilation failed:\s*)?/', '', $why));
     $why = trim((string)preg_replace('/\s+at offset \d+$/', '', $why));          // the offset counts bytes, which is confusing for umlauts
-    if ($why === '') $why = preg_last_error_msg();
+    if ($why === '') $why = function_exists('preg_last_error_msg') ? preg_last_error_msg() : 'error ' . preg_last_error();   // the function is PHP 8
     $out = '(' . $why . ')';
     if (stripos($why, 'lookbehind') !== false) {
         $re = '';   // (?<!X.*)Y = Y with no X anywhere before it, (?<=X.*)Y = Y with an X anywhere before it
