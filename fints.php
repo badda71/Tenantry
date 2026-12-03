@@ -23,7 +23,6 @@ const FINTS_OVERLAP = 7;      // later fetches start this many days before the p
 const FINTS_MAXKNOWN = 30;    // accounts remembered per connection
 const FINTS_HIST = 20;        // fetches remembered per account (to find the last one that still counts)
 const FINTS_RETRY = 90;       // an undone fetch is fetched again only while it is not older than this many days
-const FINTS_BANKFILE = 6291456;    // largest bank list file accepted (bytes)
 
 /* ====================================================================== the service */
 
@@ -106,18 +105,17 @@ function fintsApiText(array $r): string {
     return trim($h . ($hi !== '' ? ' ' . $hi : '') . ($m !== '' ? "\n" . $m : ''));
 }
 
-/** What the service says about itself: readiness, its bank list, and whether this key may load that list. Asked once per request. */
+/** What the service says about itself: readiness and how many banks its bank list holds (the list is loaded at the service). Asked once per request. */
 function fintsStatus(): array {
     static $c = null;
     if ($c !== null) return $c;
-    $c = ['ok' => false, 'error' => '', 'problems' => [], 'n' => 0, 'date' => '', 'file' => '', 'admin' => false, 'version' => '', 'client' => ''];
+    $c = ['ok' => false, 'error' => '', 'problems' => [], 'n' => 0, 'version' => ''];
     if (($why = fintsReady()) !== '') { $c['error'] = $why; return $c; }
     $r = fintsApi('GET', '/v1/status', null, 8);
     if ($r['status'] !== 200 || !is_array($r['json'])) { $c['error'] = fintsApiText($r); return $c; }
     $j = $r['json'];
     $c['ok'] = true; $c['problems'] = array_map('strval', (array)($j['problems'] ?? [])); $c['version'] = (string)($j['version'] ?? '');
-    $c['n'] = (int)($j['banks']['count'] ?? 0); $c['date'] = (string)($j['banks']['date'] ?? ''); $c['file'] = (string)($j['banks']['file'] ?? '');
-    $c['admin'] = !empty($j['client']['admin']); $c['client'] = (string)($j['client']['name'] ?? '');
+    $c['n'] = (int)($j['banks']['count'] ?? 0);
     return $c;
 }
 /** Connections of the service that are blocked (after wrong PINs): [remote id => ['until' => timestamp, 'reason' => ...]]. */
@@ -155,19 +153,6 @@ function fintsFind(PDO $pdo): void {
                       'rows' => array_map(function ($b) { return ['blz' => (string)$b['blz'], 'name' => (string)$b['name'], 'city' => (string)($b['city'] ?? ''), 'url' => (string)$b['url']]; }, (array)($r['json']['banks'] ?? []))],
                      JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
     exit;
-}
-/** The text for a refusal of the bank list upload (the service's error code → our own words). */
-function fintsBankListError(array $r): string {
-    $code = (string)($r['json']['error']['code'] ?? '');
-    switch ($code) {
-    case 'forbidden': return t('This API key may not load the bank list. Load it on the service (php admin.php banks:load FILE) or use an admin key.');
-    case 'too_large': return t('The file is too large for a bank list.');
-    case 'unreadable': return t('The file could not be read.');
-    case 'columns_not_found': return t('The columns for bank code, name and address were not found in this file.');
-    case 'no_banks': return t('No bank with a FinTS (PIN/TAN) address was found in this file.');
-    case 'save_failed': return t('The bank list could not be saved.');
-    }
-    return fintsApiText($r);
 }
 
 /* ====================================================================== connections */
@@ -587,15 +572,6 @@ function fintsPost(PDO $pdo, string $a): void {
         if ($old) $pdo->prepare('UPDATE fints_conn SET name=?, bank_code=?, url=?, user_id=?, remote_id=? WHERE id=?')->execute([$v['name'], $v['bank_code'], $v['url'], $v['user_id'], $rid ?: null, $id]);
         else $pdo->prepare('INSERT INTO fints_conn(name, bank_code, url, user_id, remote_id) VALUES (?,?,?,?,?)')->execute([$v['name'], $v['bank_code'], $v['url'], $v['user_id'], $rid ?: null]);
         go('bank', t('Connection saved.'), $back);
-    case 'fints_banks':       // load the bank list into the service
-        $f = $_FILES['file'] ?? null;
-        if (!$f || (int)$f['error'] === UPLOAD_ERR_NO_FILE) go('bank', t('Choose the bank list file first.'), $back, true);
-        if (in_array((int)$f['error'], [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true) || (int)$f['size'] > FINTS_BANKFILE) go('bank', t('The file is too large for a bank list.'), $back, true);
-        if ((int)$f['error'] !== UPLOAD_ERR_OK || !is_uploaded_file($f['tmp_name'])) go('bank', t('The file could not be uploaded.'), $back, true);
-        if ($why = fintsReady()) go('bank', $why, $back, true);
-        $r = fintsApi('PUT', '/v1/banks', null, 120, (string)file_get_contents($f['tmp_name']), ['X-Filename: ' . preg_replace('/[^A-Za-z0-9._ -]/', '_', basename((string)$f['name']))]);
-        if ($r['status'] !== 200) go('bank', fintsBankListError($r), $back, true);
-        go('bank', t('Bank list loaded: %d banks.', (int)($r['json']['count'] ?? 0)), $back);
     case 'fints_delete':
         $c = fintsConn($pdo, $id);
         if ($c && $c['remote_id'] && fintsReady() === '') fintsApi('DELETE', '/v1/connections/' . (int)$c['remote_id'], null, 10);   // best effort: a copy left behind is harmless
@@ -711,10 +687,9 @@ function fintsOverview(PDO $pdo): void {
     if ($why !== '') echo '<div class="errs">' . nl2br(h($why)) . '</div>';
     elseif ($st['ok']) echo '<p class="mute" style="font-size:.85rem;margin:-.25rem 0 .75rem">' . h(t('FinTS service: %1$s (version %2$s)', (string)fintsServiceCfg()['url'], $st['version'])) . '</p>';
 
-    if ($st['ok'] && $st['n'] === 0) echo fintsBankListCard($st);     // without the list the address must be typed in: say so first
     $conns = fintsConns($pdo); $blocks = $st['ok'] ? fintsBlocks() : [];
     echo '<div class="bar"><h2 style="margin:0">' . h(t('Connections')) . '</h2><a class="btn primary" href="?p=bank&amp;a=fints_edit">' . h(t('Add connection')) . '</a></div>';
-    if (!$conns) { echo '<p class="empty">' . h(t('No connection yet. Add one for each bank.')) . '</p>'; if ($st['ok'] && $st['n'] > 0) echo fintsBankListCard($st); return; }
+    if (!$conns) { echo '<p class="empty">' . h(t('No connection yet. Add one for each bank.')) . '</p>'; return; }
     foreach ($conns as $c) {
         $i = (int)$c['id'];
         $tan = $c['tan_mode'] === null ? '<span class="mute">' . h(t('not chosen yet')) . '</span>'
@@ -736,20 +711,6 @@ function fintsOverview(PDO $pdo): void {
            . '<form method="post" class="inline" style="margin-left:.75rem" action="?p=bank&amp;a=fints_delete&amp;id=' . $i . '" onsubmit="return confirm(' . jsq(t('Delete this connection?')) . ')">' . csrf() . '<button class="link danger">' . h(t('Delete')) . '</button></form></div></div>';
     }
     echo '<p class="note">' . h(t('“Check address” only tests whether the FinTS service can reach the bank server and trusts its certificate. No PIN is needed for that.')) . '</p>';
-    if ($st['ok'] && $st['n'] > 0) echo fintsBankListCard($st);
-}
-
-/** The card for the bank list: what it is for, how many banks it holds, and (with an admin key) the upload. The list itself is kept by the service. */
-function fintsBankListCard(array $st): string {
-    $o = '<div class="card"><h3>' . h(t('Bank list')) . '</h3>';
-    $o .= $st['n'] > 0
-        ? '<p style="margin:0 0 .5rem">' . h(t('%1$d banks with a FinTS address, loaded on %2$s.', $st['n'], $st['date'] !== '' ? dmy($st['date']) : '–')) . ($st['file'] !== '' ? ' <span class="mute">(' . h($st['file']) . ')</span>' : '') . '</p>'
-        : '<p style="margin:0 0 .5rem">' . h(t('No bank list loaded yet. Without it you have to enter the FinTS address of your bank yourself.')) . '</p>';
-    if (!$st['admin']) return $o . '<p class="note" style="margin:0">' . h(t('The bank list is kept by the FinTS service. Whoever runs the service loads it there (php admin.php banks:load FILE), or gives this application an admin key to load it from here.')) . '</p></div>';
-    return $o . '<p class="note" style="margin:0 0 .75rem">' . h(t('With a bank list, Tenantry finds the FinTS address of your bank from its name, bank code or your IBAN. The official FinTS bank list of Die Deutsche Kreditwirtschaft is only handed out to registered FinTS products (like yours), so it is not part of Tenantry: download it once and load it here. A CSV or JSON file with bank code, name and PIN/TAN address is read.')) . '</p>'
-        . '<form method="post" class="inline" enctype="multipart/form-data" action="?p=bank&amp;a=fints_banks">' . csrf()
-        . '<input type="file" name="file" accept=".csv,.txt,.json" required aria-label="' . h(t('Bank list file')) . '"> '
-        . '<button class="' . ($st['n'] > 0 ? '' : 'primary') . '">' . h($st['n'] > 0 ? t('Replace bank list') : t('Load bank list')) . '</button></form></div>';
 }
 
 /** Which accounts of this connection are imported, with the label that becomes the "Source" of their payments. */
@@ -820,7 +781,7 @@ function fintsForm(PDO $pdo, int $id): void {
     } else {
         echo '<label class="wide"><span>' . h(t('Bank (fills in the fields below)')) . '</span><select id="fpre"><option value="">' . h(t('Other bank')) . '</option>';
         foreach (FINTS_PRESETS as $k => $p) echo '<option value="' . h($k) . '">' . h($p[0]) . '</option>';
-        echo '</select></label><p class="note wide" style="margin:0">' . h(t('No bank list is loaded, so the address has to be entered by hand.')) . ' <a href="?p=bank&amp;a=fints">' . h(t('Load a bank list')) . '</a></p>';
+        echo '</select></label><p class="note wide" style="margin:0">' . h(t('The FinTS service has no bank list, so the address has to be entered by hand.')) . '</p>';
     }
     echo '<label class="wide"><span>' . h(t('Name of this connection (later used as the “Source” of the payments)')) . '</span><input name="name" id="fname" value="' . h($c['name']) . '" required maxlength="60"></label>'
        . '<label><span>' . h(t('Bank code (BLZ)')) . '</span><input name="bank_code" id="fblz" value="' . h($c['bank_code']) . '" required inputmode="numeric" maxlength="8" pattern="\d{8}"></label>'

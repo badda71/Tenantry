@@ -35,7 +35,7 @@ Without `fints_service` the rest of Tenantry works as before; the bank import pa
 
 ## Bank list
 
-To find the FinTS address of a bank, the service needs a bank list. The official FinTS bank list of Die Deutsche Kreditwirtschaft is only handed out to registered FinTS products, so it is not part of Tenantry or the service: download it once and load it either at the service (`php admin.php banks:load FILE`) or, when the API key of Tenantry is an admin key (`client:add Tenantry --admin`), under **Bank import → Bank connection → Bank list**. It is read as downloaded (CSV, any of `;` `,` or tab, Windows-1252 or UTF-8), or as a JSON list with `blz`, `name` and `pinTanURL`. Only banks with a PIN/TAN address are used. Loading a new file replaces the list. Without a list you can still enter the bank code and address by hand.
+To find the FinTS address of a bank, the service needs a bank list. The official FinTS bank list of Die Deutsche Kreditwirtschaft is only handed out to registered FinTS products, so it is not part of Tenantry or the service: download it once and load it at the service (`php admin.php banks:load FILE`, or the service’s API); Tenantry has nothing to load. The service reads it as downloaded (CSV, any of `;` `,` or tab, Windows-1252 or UTF-8), or as a JSON list with `blz`, `name` and `pinTanURL`. Only banks with a PIN/TAN address are used. Loading a new file replaces the list. Without a list you can still enter the bank code and address by hand.
 
 ## Install
 
